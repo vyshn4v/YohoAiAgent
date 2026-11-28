@@ -1,10 +1,13 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import {
+  CONSUME_OTP_LUA,
   consumeVerifiedEmail,
   generateOtp,
   hashOtp,
+  hasDispatchedOtp,
   isEmailVerified,
   markEmailVerified,
+  markOtpDispatched,
   storeHashedOtp,
   verifyEnteredOtp,
 } from '../src/services/otpService.js';
@@ -26,9 +29,12 @@ describe('OTP Service', () => {
       return redisStore.get(key) || null;
     });
 
-    vi.spyOn(redisClient, 'del').mockImplementation(async (key: any) => {
-      redisStore.delete(key);
-      return 1 as any;
+    vi.spyOn(redisClient, 'del').mockImplementation(async (...keys: any[]) => {
+      let deleted = 0;
+      for (const k of keys) {
+        if (redisStore.delete(String(k))) deleted++;
+      }
+      return deleted as any;
     });
 
     vi.spyOn(redisClient, 'incr').mockImplementation(async (key: any) => {
@@ -45,12 +51,37 @@ describe('OTP Service', () => {
       const args = rest.slice(keyCount).map(String);
 
       // Simulate Redis single-threaded atomic Lua execution across synchronous store operations
-      if (s.includes("'EXHAUSTED'")) {
+      if (keyCount === 5 && s.includes("'0'")) {
         const [otpKey, attemptsKey, verifiedKey, dispatchedKey, recentlyVerifiedKey] = keys;
+        const [hashed] = args;
+        redisStore.set(otpKey, hashed);
+        redisStore.set(attemptsKey, '0');
+        redisStore.delete(verifiedKey);
+        redisStore.delete(dispatchedKey);
+        redisStore.delete(recentlyVerifiedKey);
+        return 1 as any;
+      }
+
+      if (keyCount === 2) {
+        const [otpKey, dispatchedKey] = keys;
+        const [hashedOtp] = args;
+        if (redisStore.get(otpKey) !== hashedOtp) {
+          return 0 as any;
+        }
+        redisStore.set(dispatchedKey, hashedOtp);
+        return 1 as any;
+      }
+
+      if (s.includes("'EXHAUSTED'")) {
+        const [otpKey, attemptsKey, verifiedKey, dispatchedKey, recentlyVerifiedKey, verifiedGenKey] = keys;
         const maxAttempts = Number(args[0]);
         const storedHash = redisStore.get(otpKey);
         if (!storedHash) {
-          return ['MISSING', redisStore.get(recentlyVerifiedKey) || '', '0'] as any;
+          return [
+            'MISSING',
+            redisStore.get(recentlyVerifiedKey) || '',
+            redisStore.get(verifiedGenKey) || '',
+          ] as any;
         }
         const attempts = parseInt(redisStore.get(attemptsKey) || '0', 10) + 1;
         redisStore.set(attemptsKey, String(attempts));
@@ -64,8 +95,8 @@ describe('OTP Service', () => {
         return ['ACTIVE', storedHash, String(attempts)] as any;
       }
 
-      if (s.includes("'true'") && keyCount === 5) {
-        const [otpKey, attemptsKey, verifiedKey, dispatchedKey, recentlyVerifiedKey] = keys;
+      if (s.includes("'true'") && keyCount === 6) {
+        const [otpKey, attemptsKey, verifiedKey, dispatchedKey, recentlyVerifiedKey, verifiedGenKey] = keys;
         const [expectedHash] = args;
         if (redisStore.get(otpKey) !== expectedHash) {
           return 0 as any;
@@ -75,6 +106,20 @@ describe('OTP Service', () => {
         redisStore.delete(dispatchedKey);
         redisStore.set(verifiedKey, 'true');
         redisStore.set(recentlyVerifiedKey, expectedHash);
+        const nextGen = parseInt(redisStore.get(verifiedGenKey) || '0', 10) + 1;
+        redisStore.set(verifiedGenKey, String(nextGen));
+        return 1 as any;
+      }
+
+      if (keyCount === 3 && s.includes('currentGen')) {
+        const [verifiedKey, verifiedGenKey, recentlyVerifiedKey] = keys;
+        const [observedGen] = args;
+        const currentGen = redisStore.get(verifiedGenKey) || '';
+        if (currentGen !== observedGen) {
+          return 0 as any;
+        }
+        redisStore.delete(verifiedKey);
+        redisStore.delete(recentlyVerifiedKey);
         return 1 as any;
       }
 
@@ -258,9 +303,107 @@ describe('OTP Service', () => {
     expect(failed.success).toBe(false);
     expect(await isEmailVerified(testEmail)).toBe(false);
 
-    // Explicitly consuming verified status after booking clears it too
+    // Explicitly consuming verified status after booking clears both verified and recently-consumed keys
     await markEmailVerified(testEmail);
     await consumeVerifiedEmail(testEmail);
     expect(await isEmailVerified(testEmail)).toBe(false);
+  });
+
+  it('atomically prevents stale dispatch markers and resets attempt counter on resend', async () => {
+    const firstHash = await storeHashedOtp(testEmail, '111111');
+    const failedOnce = await verifyEnteredOtp(testEmail, '000000');
+    expect(failedOnce.message).toContain('4 attempt(s) remaining');
+
+    // Resending overwrites challenge, clears old attempts, and rejects stale dispatch marker write
+    const secondHash = await storeHashedOtp(testEmail, '222222');
+    expect(await markOtpDispatched(testEmail, firstHash)).toBe(false);
+    expect(await hasDispatchedOtp(testEmail)).toBe(false);
+
+    expect(await markOtpDispatched(testEmail, secondHash)).toBe(true);
+    expect(await hasDispatchedOtp(testEmail)).toBe(true);
+
+    const firstFailedAfterResend = await verifyEnteredOtp(testEmail, '000000');
+    expect(firstFailedAfterResend.message).toContain('4 attempt(s) remaining');
+  });
+
+  it('does not delete a newer verified marker if verification generation changed mid-flight', async () => {
+    await markEmailVerified(testEmail);
+    const origEval = redisClient.eval.bind(redisClient);
+    let releaseClear!: () => void;
+    const pauseClear = new Promise<void>((resolve) => {
+      releaseClear = resolve;
+    });
+    let paused = true;
+
+    vi.spyOn(redisClient, 'eval').mockImplementation(async (...args: any[]) => {
+      if (paused && String(args[0]).includes('currentGen')) {
+        paused = false;
+        await pauseClear;
+      }
+      return origEval(...(args as [any]));
+    });
+
+    const staleMissingReq = verifyEnteredOtp(testEmail, '999999');
+    // Another request finishes verification and bumps verified_gen before stale request deletes verifiedKey
+    await markEmailVerified(testEmail);
+    releaseClear();
+
+    const staleRes = await staleMissingReq;
+    expect(staleRes.success).toBe(false);
+    expect(await isEmailVerified(testEmail)).toBe(true);
+  });
+
+  it('executes production CONSUME_OTP_LUA atomically against Redis so only one concurrent redemption succeeds', async () => {
+    vi.restoreAllMocks();
+    const uniqueEmail = `redis-lua-${Date.now()}@example.com`;
+    const otpKey = `otp:${uniqueEmail}`;
+    const attemptsKey = `otp_attempts:${uniqueEmail}`;
+    const verifiedKey = `verified_email:${uniqueEmail}`;
+    const dispatchedKey = `otp_dispatched:${uniqueEmail}`;
+    const recentlyVerifiedKey = `otp_recent:${uniqueEmail}`;
+    const verifiedGenKey = `verified_gen:${uniqueEmail}`;
+    const hashed = hashOtp(uniqueEmail, '654321');
+
+    try {
+      await redisClient.set(otpKey, hashed, 'EX', 60);
+      await redisClient.set(attemptsKey, '0', 'EX', 60);
+
+      let releaseBarrier!: () => void;
+      const barrier = new Promise<void>((resolve) => {
+        releaseBarrier = resolve;
+      });
+      const contenders = Array.from({ length: 5 }, async () => {
+        await barrier;
+        return redisClient.eval(
+          CONSUME_OTP_LUA,
+          6,
+          otpKey,
+          attemptsKey,
+          verifiedKey,
+          dispatchedKey,
+          recentlyVerifiedKey,
+          verifiedGenKey,
+          hashed,
+          '60',
+          '10',
+          '120'
+        );
+      });
+      releaseBarrier();
+      const results = (await Promise.all(contenders)).map(Number);
+
+      expect(results.filter((v) => v === 1)).toHaveLength(1);
+      expect(results.filter((v) => v === 0)).toHaveLength(4);
+      expect(await redisClient.get(verifiedKey)).toBe('true');
+    } finally {
+      await redisClient.del(
+        otpKey,
+        attemptsKey,
+        verifiedKey,
+        dispatchedKey,
+        recentlyVerifiedKey,
+        verifiedGenKey
+      );
+    }
   });
 });

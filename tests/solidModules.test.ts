@@ -60,13 +60,17 @@ function createStatefulRedisMock() {
       const args = rest.slice(keyCount).map(String);
 
       if (s.includes("'NX'") && s.includes('incr')) {
-        const [lockKey, fenceKey] = keys;
+        const [lockKey, globalFenceKey, savedFenceKey] = keys;
         const [lockToken, ttlMs] = args;
         if (readKey(lockKey) !== null) return null as any;
         store.set(lockKey, lockToken);
         expiresAt.set(lockKey, Date.now() + Number(ttlMs));
-        const fence = Number(store.get(fenceKey) || '0') + 1;
-        store.set(fenceKey, String(fence));
+        let fence = Number(store.get(globalFenceKey) || '0') + 1;
+        const savedFence = Number(readKey(savedFenceKey) || '0');
+        if (fence <= savedFence) {
+          fence = savedFence + 1;
+        }
+        store.set(globalFenceKey, String(fence));
         return fence as any;
       }
 
@@ -294,108 +298,201 @@ describe('SOLID Module Unit Tests', () => {
     });
 
     it('renews long-running lock leases so a slow valid turn can still save normally', async () => {
-      const mock = createStatefulRedisMock();
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2026-11-27T15:00:00.000Z'));
+      try {
+        const mock = createStatefulRedisMock();
 
-      await withConversationLock(
-        'conv-lease-ok',
-        async () => {
-          await new Promise((r) => setTimeout(r, 140));
-          await saveConversationSession('conv-lease-ok', [new HumanMessage('slow-valid')], { name: 'Ok' });
-        },
-        { lockTtlMs: 80, renewIntervalMs: 20 }
-      );
+        let notifyLocked!: () => void;
+        const locked = new Promise<void>((resolve) => {
+          notifyLocked = resolve;
+        });
+        let releaseSave!: () => void;
+        const waitForSave = new Promise<void>((resolve) => {
+          releaseSave = resolve;
+        });
 
-      const saved = await getConversationSession('conv-lease-ok');
-      expect(saved.messages).toHaveLength(1);
-      expect(saved.messages[0].content).toBe('slow-valid');
-      expect(
-        mock.evalSpy.mock.calls.some(([script]) => String(script).includes('pexpire'))
-      ).toBe(true);
+        const slowTurn = withConversationLock(
+          'conv-lease-ok',
+          async () => {
+            notifyLocked();
+            await waitForSave;
+            await saveConversationSession('conv-lease-ok', [new HumanMessage('slow-valid')], { name: 'Ok' });
+          },
+          { lockTtlMs: 80, renewIntervalMs: 20 }
+        );
+
+        await locked;
+        // Advance controlled clock across multiple renewals and beyond the initial 80ms lease deadline
+        await vi.advanceTimersByTimeAsync(20);
+        await vi.advanceTimersByTimeAsync(20);
+        await vi.advanceTimersByTimeAsync(20);
+        await vi.advanceTimersByTimeAsync(30); // t=90ms > 80ms initial TTL
+
+        releaseSave();
+        await slowTurn;
+
+        const saved = await getConversationSession('conv-lease-ok');
+        expect(saved.messages).toHaveLength(1);
+        expect(saved.messages[0].content).toBe('slow-valid');
+        expect(
+          mock.evalSpy.mock.calls.some(([script]) => String(script).includes('pexpire'))
+        ).toBe(true);
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
-    it('rejects stale turn saves atomically when lock lease expires or is superseded by a newer fence', async () => {
-      const mock = createStatefulRedisMock();
+    it('rejects stale turn saves atomically when lock token is mismatched or incoming fence is below saved fence', async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2026-11-27T15:00:00.000Z'));
+      try {
+        const mock = createStatefulRedisMock();
 
-      let releaseStaleSave!: () => void;
-      const letStaleSaveRun = new Promise<void>((resolve) => {
-        releaseStaleSave = resolve;
-      });
-      let notifyStaleLocked!: () => void;
-      const staleLocked = new Promise<void>((resolve) => {
-        notifyStaleLocked = resolve;
-      });
+        // Case 1: Token mismatch after lease expires and another replica completes a turn
+        let releaseStaleSave!: () => void;
+        const letStaleSaveRun = new Promise<void>((resolve) => {
+          releaseStaleSave = resolve;
+        });
+        let notifyStaleLocked!: () => void;
+        const staleLocked = new Promise<void>((resolve) => {
+          notifyStaleLocked = resolve;
+        });
 
-      const staleTurn = withConversationLock(
-        'conv-stale',
-        async () => {
-          notifyStaleLocked();
-          await letStaleSaveRun;
-          await saveConversationSession('conv-stale', [new HumanMessage('stale-overwrite')], { name: 'Old' });
-        },
-        { lockTtlMs: 50, renewIntervalMs: 5000 }
-      );
+        const staleTurn = withConversationLock(
+          'conv-stale',
+          async () => {
+            notifyStaleLocked();
+            await letStaleSaveRun;
+            await saveConversationSession('conv-stale', [new HumanMessage('stale-overwrite')], { name: 'Old' });
+          },
+          { lockTtlMs: 50, renewIntervalMs: 5000 }
+        );
 
-      await staleLocked;
-      // Wait for stale turn's 50ms unrenewed lease to expire so a competing replica takes over via Redis
-      await new Promise((r) => setTimeout(r, 75));
+        await staleLocked;
+        await vi.advanceTimersByTimeAsync(75); // Expire 50ms unrenewed lease deterministically
 
-      const replicaBToken = 'replica-b-token';
-      const replicaBFence = await redisClient.eval(
-        "if redis.call('set', KEYS[1], ARGV[1], 'PX', tonumber(ARGV[2]), 'NX') then return redis.call('incr', KEYS[2]) end return nil",
-        2,
-        'session_lock:conv-stale',
-        'session_fence:conv-stale',
-        replicaBToken,
-        '1000'
-      );
-      expect(Number(replicaBFence)).toBe(2);
+        const replicaBToken = 'replica-b-token';
+        const replicaBFence = await redisClient.eval(
+          "if redis.call('set', KEYS[1], ARGV[1], 'PX', tonumber(ARGV[2]), 'NX') then local nextFence = redis.call('incr', KEYS[2]) local savedFence = tonumber(redis.call('get', KEYS[3]) or '0') if nextFence <= savedFence then nextFence = savedFence + 1 redis.call('set', KEYS[2], tostring(nextFence)) end return nextFence end return nil",
+          3,
+          'session_lock:conv-stale',
+          'session:global_fence',
+          'session_saved_fence:conv-stale',
+          replicaBToken,
+          '1000'
+        );
+        expect(Number(replicaBFence)).toBe(2);
 
-      const replicaBCommit = await redisClient.eval(
-        "if redis.call('get', KEYS[2]) ~= ARGV[3] then return -1 end local incomingFence = tonumber(ARGV[4]) local savedFence = tonumber(redis.call('get', KEYS[3]) or '0') if savedFence > incomingFence then return -2 end redis.call('set', KEYS[3], tostring(incomingFence), 'EX', tonumber(ARGV[2])) redis.call('set', KEYS[1], ARGV[1], 'EX', tonumber(ARGV[2])) return 1",
-        3,
-        'session:conv-stale',
-        'session_lock:conv-stale',
-        'session_saved_fence:conv-stale',
-        JSON.stringify({
-          messages: [{ role: 'human', content: 'newer-turn' }],
-          leadInfo: { name: 'New' },
-          isVerified: false,
-          updatedAt: Date.now(),
-        }),
-        '86400',
-        replicaBToken,
-        String(replicaBFence)
-      );
-      expect(Number(replicaBCommit)).toBe(1);
+        const replicaBCommit = await redisClient.eval(
+          "if redis.call('get', KEYS[2]) ~= ARGV[3] then return -1 end local incomingFence = tonumber(ARGV[4]) local savedFence = tonumber(redis.call('get', KEYS[3]) or '0') if savedFence > incomingFence then return -2 end redis.call('set', KEYS[3], tostring(incomingFence), 'EX', tonumber(ARGV[2])) redis.call('set', KEYS[1], ARGV[1], 'EX', tonumber(ARGV[2])) return 1",
+          3,
+          'session:conv-stale',
+          'session_lock:conv-stale',
+          'session_saved_fence:conv-stale',
+          JSON.stringify({
+            messages: [{ role: 'human', content: 'newer-turn' }],
+            leadInfo: { name: 'New' },
+            isVerified: false,
+            updatedAt: Date.now(),
+          }),
+          '86400',
+          replicaBToken,
+          String(replicaBFence)
+        );
+        expect(Number(replicaBCommit)).toBe(1);
 
-      await redisClient.eval(
-        "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end",
-        1,
-        'session_lock:conv-stale',
-        replicaBToken
-      );
+        await redisClient.eval(
+          "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end",
+          1,
+          'session_lock:conv-stale',
+          replicaBToken
+        );
 
-      releaseStaleSave();
-      await expect(staleTurn).rejects.toThrow(StaleSessionLockError);
+        releaseStaleSave();
+        await expect(staleTurn).rejects.toThrow(StaleSessionLockError);
 
-      // Newer Redis commit must remain intact and stale turn must not poison local fallback
-      const finalSession = await getConversationSession('conv-stale');
-      expect(finalSession.leadInfo.name).toBe('New');
-      expect(finalSession.messages).toHaveLength(1);
-      expect(finalSession.messages[0].content).toBe('newer-turn');
-      expect(mock.readKey('session_lock:conv-stale')).toBeNull();
+        const finalSession = await getConversationSession('conv-stale');
+        expect(finalSession.leadInfo.name).toBe('New');
+        expect(finalSession.messages).toHaveLength(1);
+        expect(finalSession.messages[0].content).toBe('newer-turn');
+        expect(mock.readKey('session_lock:conv-stale')).toBeNull();
+
+        // Exercise local fallback after stale save rejection to confirm stale-overwrite was never stored locally
+        mock.getSpy.mockRejectedValueOnce(new Error('Redis read failed'));
+        const fallbackSession = await getConversationSession('conv-stale');
+        expect(
+          fallbackSession.messages.some((m) => String(m.content).includes('stale-overwrite'))
+        ).toBe(false);
+        expect(fallbackSession.messages).toEqual([]);
+
+        // Case 2: Matching lock token with incoming fence below saved fence
+        let notifyFenceLocked!: () => void;
+        const fenceLocked = new Promise<void>((resolve) => {
+          notifyFenceLocked = resolve;
+        });
+        let releaseFenceSave!: () => void;
+        const waitForFenceSave = new Promise<void>((resolve) => {
+          releaseFenceSave = resolve;
+        });
+
+        const lowerFenceTurn = withConversationLock(
+          'conv-stale-fence',
+          async () => {
+            notifyFenceLocked();
+            await waitForFenceSave;
+            await saveConversationSession(
+              'conv-stale-fence',
+              [new HumanMessage('lower-fence-stale')],
+              { name: 'Stale' }
+            );
+          },
+          { lockTtlMs: 500, renewIntervalMs: 100 }
+        );
+
+        await fenceLocked;
+        const newerPayload = JSON.stringify({
+          messages: [{ role: 'human', content: 'higher-fence-newer' }],
+          leadInfo: { name: 'FencedNew' },
+          isVerified: true,
+          updatedAt: Date.now() + 10,
+        });
+        mock.store.set('session:conv-stale-fence', newerPayload);
+        mock.store.set('session_saved_fence:conv-stale-fence', '99');
+
+        releaseFenceSave();
+        await expect(lowerFenceTurn).rejects.toThrow('monotonic fencing token');
+
+        const protectedSession = await getConversationSession('conv-stale-fence');
+        expect(protectedSession.leadInfo.name).toBe('FencedNew');
+        expect(protectedSession.messages[0].content).toBe('higher-fence-newer');
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it('serializes overlapping in-process requests end-to-end across lease renewal and session save', async () => {
-      createStatefulRedisMock();
-      const events: string[] = [];
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2026-11-27T15:00:00.000Z'));
+      try {
+        createStatefulRedisMock();
+        const events: string[] = [];
 
-      await Promise.all([
-        withConversationLock(
+        let notifyReq1Locked!: () => void;
+        const req1Locked = new Promise<void>((resolve) => {
+          notifyReq1Locked = resolve;
+        });
+        let releaseReq1Save!: () => void;
+        const waitForReq1Save = new Promise<void>((resolve) => {
+          releaseReq1Save = resolve;
+        });
+
+        const req1 = withConversationLock(
           'conv-overlap-full',
           async () => {
             events.push('req1-start');
-            await new Promise((r) => setTimeout(r, 120));
+            notifyReq1Locked();
+            await waitForReq1Save;
             await saveConversationSession(
               'conv-overlap-full',
               [new HumanMessage('from-req1')],
@@ -404,17 +501,30 @@ describe('SOLID Module Unit Tests', () => {
             events.push('req1-saved');
           },
           { lockTtlMs: 80, renewIntervalMs: 20 }
-        ),
-        withConversationLock('conv-overlap-full', async () => {
+        );
+
+        const req2 = withConversationLock('conv-overlap-full', async () => {
           events.push('req2-start');
           const session = await getConversationSession('conv-overlap-full');
           expect(session.messages).toHaveLength(1);
           expect(session.messages[0].content).toBe('from-req1');
           events.push('req2-read');
-        }),
-      ]);
+        });
 
-      expect(events).toEqual(['req1-start', 'req1-saved', 'req2-start', 'req2-read']);
+        await req1Locked;
+        await vi.advanceTimersByTimeAsync(20);
+        await vi.advanceTimersByTimeAsync(20);
+        await vi.advanceTimersByTimeAsync(20);
+        await vi.advanceTimersByTimeAsync(30); // Past initial 80ms TTL after multiple renewals
+        expect(events).toEqual(['req1-start']);
+
+        releaseReq1Save();
+        await Promise.all([req1, req2]);
+
+        expect(events).toEqual(['req1-start', 'req1-saved', 'req2-start', 'req2-read']);
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it('fails closed in withConversationLock when Redis lock fails or Redis is ended', async () => {

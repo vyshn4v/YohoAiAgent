@@ -205,7 +205,7 @@ describe('Node Logging & Failure Diagnostics', () => {
     vi.spyOn(otpService, 'isEmailVerified').mockResolvedValueOnce(false);
     vi.spyOn(otpService, 'hasDispatchedOtp').mockResolvedValueOnce(false);
     vi.spyOn(otpService, 'storeHashedOtp').mockResolvedValueOnce('hashed');
-    vi.spyOn(otpService, 'markOtpDispatched').mockResolvedValueOnce();
+    vi.spyOn(otpService, 'markOtpDispatched').mockResolvedValueOnce(true);
     vi.spyOn(emailQueue, 'enqueueOtpEmail').mockResolvedValueOnce('job-99' as any);
 
     vi.spyOn(ChatOpenAI.prototype, 'withStructuredOutput').mockReturnValueOnce({

@@ -9,9 +9,17 @@ export const LOCK_TTL_MS = 60_000;
 const LOCK_WAIT_TIMEOUT_MS = 30_000;
 const LOCK_RETRY_DELAY_MS = 50;
 
+const GLOBAL_FENCE_KEY = 'session:global_fence';
+
 const ACQUIRE_LOCK_LUA = `
   if redis.call('set', KEYS[1], ARGV[1], 'PX', tonumber(ARGV[2]), 'NX') then
-    return redis.call('incr', KEYS[2])
+    local nextFence = redis.call('incr', KEYS[2])
+    local savedFence = tonumber(redis.call('get', KEYS[3]) or '0')
+    if nextFence <= savedFence then
+      nextFence = savedFence + 1
+      redis.call('set', KEYS[2], tostring(nextFence))
+    end
+    return nextFence
   end
   return nil
 `;
@@ -98,10 +106,6 @@ function sessionRedisKey(conversationId: string): string {
 
 function sessionLockKey(conversationId: string): string {
   return `session_lock:${conversationId}`;
-}
-
-function sessionFenceKey(conversationId: string): string {
-  return `session_fence:${conversationId}`;
 }
 
 function sessionSavedFenceKey(conversationId: string): string {
@@ -309,16 +313,17 @@ async function acquireRedisLock(
   if (redisClient.status === 'end') return null;
 
   const lockKey = sessionLockKey(conversationId);
-  const fenceKey = sessionFenceKey(conversationId);
+  const savedFenceKey = sessionSavedFenceKey(conversationId);
   const deadline = Date.now() + LOCK_WAIT_TIMEOUT_MS;
 
   while (true) {
     try {
       const fence = await redisClient.eval(
         ACQUIRE_LOCK_LUA,
-        2,
+        3,
         lockKey,
-        fenceKey,
+        GLOBAL_FENCE_KEY,
+        savedFenceKey,
         lockToken,
         String(lockTtlMs)
       );
@@ -356,6 +361,25 @@ async function releaseRedisLock(conversationId: string, lockToken: string): Prom
 export interface ConversationLockOptions {
   lockTtlMs?: number;
   renewIntervalMs?: number;
+}
+
+/**
+ * Allows an already-confirmed booking turn to return cleanly if lease ownership lapsed
+ * right before session persistence, while rethrowing stale lock errors on other turns.
+ */
+export function logOrRethrowStaleSessionError(
+  err: unknown,
+  conversationId: string,
+  confirmedEnquiryId?: string | null
+): void {
+  if (err instanceof StaleSessionLockError && confirmedEnquiryId) {
+    createNodeLogger('SessionStore', conversationId).warn(
+      'Session save rejected after booking confirmation due to stale lock; reporting booking outcome',
+      { confirmedEnquiryId }
+    );
+    return;
+  }
+  throw err;
 }
 
 /**

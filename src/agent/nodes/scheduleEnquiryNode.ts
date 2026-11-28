@@ -92,6 +92,7 @@ function buildScheduleReply(
     leadInfo,
     messages: [new AIMessage(replyMsg)],
     uiAction: null,
+    confirmedEnquiryId: null,
     ...extra,
   };
 }
@@ -158,7 +159,10 @@ async function handleOtpVerificationFlow(params: {
     ? 'Your email has been successfully verified! ✅ Vyshnav will review your details and reach out within 24 hours.'
     : `Unable to finalize consultation: ${scheduleParsed.message || 'Please try again later.'}`;
 
-  return buildScheduleReply(replyMsg, leadInfo, { isVerified: !confirmed });
+  return buildScheduleReply(replyMsg, leadInfo, {
+    isVerified: !confirmed,
+    confirmedEnquiryId: confirmed ? scheduleParsed.enquiryId ?? null : null,
+  });
 }
 
 async function handleBookingOrOtpDispatchFlow(params: {
@@ -188,7 +192,7 @@ async function handleBookingOrOtpDispatchFlow(params: {
     return buildScheduleReply(
       'Your consultation is confirmed! ✅ Vyshnav will review your details and reach out within 24 hours.',
       leadInfo,
-      { isVerified: false }
+      { isVerified: false, confirmedEnquiryId: scheduleParsed.enquiryId ?? null }
     );
   }
 

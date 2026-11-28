@@ -54,7 +54,7 @@ describe('LangGraph Agent Multi-Node Orchestration', () => {
 
   it('should require all details and trigger OTP dispatch when name, email, phone, and reason are given', async () => {
     vi.spyOn(otpService, 'storeHashedOtp').mockResolvedValue('fakehash');
-    vi.spyOn(otpService, 'markOtpDispatched').mockResolvedValue();
+    vi.spyOn(otpService, 'markOtpDispatched').mockResolvedValue(true);
     vi.spyOn(otpService, 'hasDispatchedOtp').mockResolvedValue(false);
     vi.spyOn(emailQueue, 'enqueueOtpEmail').mockResolvedValue('job-123' as any);
     vi.spyOn(otpService, 'isEmailVerified').mockResolvedValue(false);
@@ -85,15 +85,39 @@ describe('LangGraph Agent Multi-Node Orchestration', () => {
   });
 
   it('should handle OTP verification and guide user to complete booking', async () => {
+    const store = new Map<string, string>();
+    vi.spyOn(redisClient, 'get').mockImplementation(async (k: any) => store.get(String(k)) ?? null);
+    vi.spyOn(redisClient, 'set').mockImplementation(async (k: any, v: any) => {
+      store.set(String(k), String(v));
+      return 'OK' as any;
+    });
+    vi.spyOn(redisClient, 'del').mockImplementation(async (...keys: any[]) => {
+      keys.forEach((k) => store.delete(String(k)));
+      return keys.length as any;
+    });
+    vi.spyOn(redisClient, 'lpush').mockResolvedValue(1 as any);
+    vi.spyOn(redisClient, 'ltrim').mockResolvedValue('OK' as any);
+    vi.spyOn(redisClient, 'eval').mockImplementation(async (script: any, numKeys: any, ...rest: any[]) => {
+      const keyCount = Number(numKeys);
+      const keys = rest.slice(0, keyCount).map(String);
+      const args = rest.slice(keyCount).map(String);
+      if (String(script).includes("'CLAIMED'")) {
+        const [metaKey, jsonKey] = keys;
+        const [metaVal, claimJson] = args;
+        if (store.has(metaKey)) return ['EXISTING', store.get(jsonKey) || ''] as any;
+        store.set(metaKey, metaVal);
+        store.set(jsonKey, claimJson);
+        return ['CLAIMED', claimJson] as any;
+      }
+      return 1 as any;
+    });
+
     vi.spyOn(otpService, 'verifyEnteredOtp').mockResolvedValue({
       success: true,
       message: 'Email successfully verified!',
     });
     vi.spyOn(otpService, 'isEmailVerified').mockResolvedValue(true);
     vi.spyOn(otpService, 'consumeVerifiedEmail').mockResolvedValue();
-    vi.spyOn(redisClient, 'set').mockResolvedValue('OK' as any);
-    vi.spyOn(redisClient, 'lpush').mockResolvedValue(1 as any);
-    vi.spyOn(redisClient, 'ltrim').mockResolvedValue('OK' as any);
     const leadNotifySpy = vi
       .spyOn(emailQueue, 'enqueueLeadNotification')
       .mockResolvedValue('job-lead' as any);

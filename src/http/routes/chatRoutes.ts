@@ -6,6 +6,7 @@ import { extractConversationalReply } from '../../agent/utils/messageUtils.js';
 import { createNodeLogger } from '../../utils/nodeLogger.js';
 import {
   getConversationSession,
+  logOrRethrowStaleSessionError,
   saveConversationSession,
   withConversationLock,
 } from '../sessionStore.js';
@@ -107,12 +108,16 @@ export function createChatRouter(): Router {
 
         const mergedLeadInfo = { ...session.leadInfo, ...(finalState.leadInfo || {}) };
         const finalIsVerified = Boolean(finalState.isVerified ?? session.isVerified);
-        await saveConversationSession(
-          conversationId,
-          [...updatedHistory, new AIMessage(replyText)],
-          mergedLeadInfo,
-          finalIsVerified
-        );
+        try {
+          await saveConversationSession(
+            conversationId,
+            [...updatedHistory, new AIMessage(replyText)],
+            mergedLeadInfo,
+            finalIsVerified
+          );
+        } catch (saveErr) {
+          logOrRethrowStaleSessionError(saveErr, conversationId, finalState.confirmedEnquiryId);
+        }
 
         const uiAction = finalState.uiAction || null;
         const retrievedCount = finalState.retrievedDocs?.length || 0;

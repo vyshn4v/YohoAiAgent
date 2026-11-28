@@ -55,6 +55,10 @@ export const AgentAnnotation = Annotation.Root({
     reducer: (_, next) => next,
     default: () => null,
   }),
+  confirmedEnquiryId: Annotation<string | null>({
+    reducer: (_, next) => next,
+    default: () => null,
+  }),
 });
 
 export type AgentStateType = typeof AgentAnnotation.State;

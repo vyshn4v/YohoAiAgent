@@ -10,15 +10,36 @@ const OTP_SECRET =
     : 'agent_otp_secure_salt_key_2026');
 const OTP_TTL_SECONDS = 300; // 5 minutes
 const VERIFIED_TTL_SECONDS = 3600; // 1 hour
+const VERIFIED_GEN_TTL_SECONDS = VERIFIED_TTL_SECONDS * 2;
 const RECENT_CONSUMED_TTL_SECONDS = 10; // Grace window so concurrent replay does not wipe verified status
 const MAX_ATTEMPTS = 5;
+const MAX_PENDING_DISPATCH_MARKERS = 500;
+const pendingDispatchMarkers = new Map<string, string>();
+
+// Atomically write replacement OTP challenge, reset attempt counter, and clear prior state
+const STORE_OTP_LUA = `
+  redis.call('set', KEYS[1], ARGV[1], 'EX', tonumber(ARGV[2]))
+  redis.call('set', KEYS[2], '0', 'EX', tonumber(ARGV[2]))
+  redis.call('del', KEYS[3], KEYS[4], KEYS[5])
+  return 1
+`;
+
+// Atomically bind dispatch marker to the active OTP challenge hash
+const MARK_OTP_DISPATCHED_LUA = `
+  if redis.call('get', KEYS[1]) ~= ARGV[1] then
+    return 0
+  end
+  redis.call('set', KEYS[2], ARGV[1], 'EX', tonumber(ARGV[2]))
+  return 1
+`;
 
 // Atomically read active challenge hash and increment attempts so invalidated challenges cannot proceed
 const VERIFY_OTP_STATE_LUA = `
   local storedHash = redis.call('get', KEYS[1])
   if not storedHash then
     local recentlyVerified = redis.call('get', KEYS[5]) or ''
-    return { 'MISSING', recentlyVerified, '0' }
+    local observedGen = redis.call('get', KEYS[6]) or ''
+    return { 'MISSING', recentlyVerified, observedGen }
   end
   local attempts = redis.call('incr', KEYS[2])
   if attempts == 1 then
@@ -35,13 +56,25 @@ const VERIFY_OTP_STATE_LUA = `
 `;
 
 // Atomically consume an active OTP only if its hash still matches the checked challenge
-const CONSUME_OTP_LUA = `
+export const CONSUME_OTP_LUA = `
   if redis.call('get', KEYS[1]) ~= ARGV[1] then
     return 0
   end
   redis.call('del', KEYS[1], KEYS[2], KEYS[4])
   redis.call('set', KEYS[3], 'true', 'EX', tonumber(ARGV[2]))
   redis.call('set', KEYS[5], ARGV[1], 'EX', tonumber(ARGV[3]))
+  redis.call('incr', KEYS[6])
+  redis.call('expire', KEYS[6], tonumber(ARGV[4]))
+  return 1
+`;
+
+// Conditionally clear verifiedKey only if its verification generation matches the observed state
+const CLEAR_VERIFIED_IF_GEN_LUA = `
+  local currentGen = redis.call('get', KEYS[2]) or ''
+  if currentGen ~= ARGV[1] then
+    return 0
+  end
+  redis.call('del', KEYS[1], KEYS[3])
   return 1
 `;
 
@@ -73,6 +106,7 @@ function otpRedisKeys(email: string) {
     verifiedKey: `verified_email:${normalizedEmail}`,
     dispatchedKey: `otp_dispatched:${normalizedEmail}`,
     recentlyVerifiedKey: `otp_recent:${normalizedEmail}`,
+    verifiedGenKey: `verified_gen:${normalizedEmail}`,
   };
 }
 
@@ -101,35 +135,76 @@ export function hashOtp(email: string, otp: string): string {
 }
 
 /**
- * Stores the hashed OTP in Redis with TTL and resets attempt counter and prior dispatch/verification markers.
+ * Atomically stores a replacement hashed OTP, resets attempt counter, and clears prior verification/dispatch markers.
  */
 export async function storeHashedOtp(email: string, otp: string): Promise<string> {
   const { normalizedEmail, otpKey, attemptsKey, verifiedKey, dispatchedKey, recentlyVerifiedKey } =
     otpRedisKeys(email);
   const hashed = hashOtp(normalizedEmail, otp);
 
-  await redisClient.set(otpKey, hashed, 'EX', OTP_TTL_SECONDS);
-  await redisClient.set(attemptsKey, '0', 'EX', OTP_TTL_SECONDS);
-  await redisClient.del(verifiedKey);
-  await redisClient.del(dispatchedKey);
-  await redisClient.del(recentlyVerifiedKey);
+  pendingDispatchMarkers.delete(normalizedEmail);
+  await redisClient.eval(
+    STORE_OTP_LUA,
+    5,
+    otpKey,
+    attemptsKey,
+    verifiedKey,
+    dispatchedKey,
+    recentlyVerifiedKey,
+    hashed,
+    String(OTP_TTL_SECONDS)
+  );
 
   return hashed;
 }
 
 /**
- * Records that a specific OTP challenge hash was successfully queued for email delivery.
+ * Atomically records that this active OTP challenge hash was queued for delivery.
  */
-export async function markOtpDispatched(email: string, hashedOtp: string): Promise<void> {
-  const { dispatchedKey } = otpRedisKeys(email);
-  await redisClient.set(dispatchedKey, hashedOtp, 'EX', OTP_TTL_SECONDS);
+export async function markOtpDispatched(email: string, hashedOtp: string): Promise<boolean> {
+  const { normalizedEmail, otpKey, dispatchedKey } = otpRedisKeys(email);
+  const updated = await redisClient.eval(
+    MARK_OTP_DISPATCHED_LUA,
+    2,
+    otpKey,
+    dispatchedKey,
+    hashedOtp,
+    String(OTP_TTL_SECONDS)
+  );
+  if (Number(updated) === 1) {
+    if (pendingDispatchMarkers.get(normalizedEmail) === hashedOtp) {
+      pendingDispatchMarkers.delete(normalizedEmail);
+    }
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Tracks an accepted OTP dispatch in-process when Redis dispatch-marker persistence fails temporarily.
+ */
+export function recordPendingOtpDispatch(email: string, hashedOtp: string): void {
+  const normalizedEmail = email.toLowerCase().trim();
+  if (
+    pendingDispatchMarkers.size >= MAX_PENDING_DISPATCH_MARKERS &&
+    !pendingDispatchMarkers.has(normalizedEmail)
+  ) {
+    const oldest = pendingDispatchMarkers.keys().next();
+    if (!oldest.done) pendingDispatchMarkers.delete(oldest.value);
+  } else {
+    pendingDispatchMarkers.delete(normalizedEmail);
+  }
+  pendingDispatchMarkers.set(normalizedEmail, hashedOtp);
 }
 
 /**
  * Removes an unsent OTP challenge only if it still holds the failed dispatch's hash.
  */
 export async function rollbackOtpChallenge(email: string, hashedOtp: string): Promise<void> {
-  const { otpKey, attemptsKey, dispatchedKey } = otpRedisKeys(email);
+  const { normalizedEmail, otpKey, attemptsKey, dispatchedKey } = otpRedisKeys(email);
+  if (pendingDispatchMarkers.get(normalizedEmail) === hashedOtp) {
+    pendingDispatchMarkers.delete(normalizedEmail);
+  }
   await redisClient.eval(ROLLBACK_OTP_LUA, 3, otpKey, attemptsKey, dispatchedKey, hashedOtp);
 }
 
@@ -147,16 +222,18 @@ export async function verifyEnteredOtp(
     verifiedKey,
     dispatchedKey,
     recentlyVerifiedKey,
+    verifiedGenKey,
   } = otpRedisKeys(email);
 
-  const [state, storedHashOrRecent, attemptsRaw] = (await redisClient.eval(
+  const [state, storedHashOrRecent, thirdField] = (await redisClient.eval(
     VERIFY_OTP_STATE_LUA,
-    5,
+    6,
     otpKey,
     attemptsKey,
     verifiedKey,
     dispatchedKey,
     recentlyVerifiedKey,
+    verifiedGenKey,
     String(MAX_ATTEMPTS)
   )) as [string, string, string];
 
@@ -166,7 +243,14 @@ export async function verifyEnteredOtp(
     const isRecentSameCode =
       Boolean(storedHashOrRecent) && hashesMatchConstantTime(storedHashOrRecent, enteredHash);
     if (!isRecentSameCode) {
-      await redisClient.del(verifiedKey);
+      await redisClient.eval(
+        CLEAR_VERIFIED_IF_GEN_LUA,
+        3,
+        verifiedKey,
+        verifiedGenKey,
+        recentlyVerifiedKey,
+        thirdField || ''
+      );
     }
     return {
       success: false,
@@ -182,7 +266,7 @@ export async function verifyEnteredOtp(
   }
 
   const storedHash = storedHashOrRecent;
-  const attempts = Number(attemptsRaw);
+  const attempts = Number(thirdField);
   const isMatch = hashesMatchConstantTime(storedHash, enteredHash);
 
   if (!isMatch) {
@@ -197,6 +281,10 @@ export async function verifyEnteredOtp(
       storedHash,
       exhausted ? '1' : '0'
     );
+
+    if (exhausted && pendingDispatchMarkers.get(normalizedEmail) === storedHash) {
+      pendingDispatchMarkers.delete(normalizedEmail);
+    }
 
     const remaining = MAX_ATTEMPTS - attempts;
     if (remaining <= 0) {
@@ -213,15 +301,17 @@ export async function verifyEnteredOtp(
 
   const consumed = await redisClient.eval(
     CONSUME_OTP_LUA,
-    5,
+    6,
     otpKey,
     attemptsKey,
     verifiedKey,
     dispatchedKey,
     recentlyVerifiedKey,
+    verifiedGenKey,
     storedHash,
     String(VERIFIED_TTL_SECONDS),
-    String(RECENT_CONSUMED_TTL_SECONDS)
+    String(RECENT_CONSUMED_TTL_SECONDS),
+    String(VERIFIED_GEN_TTL_SECONDS)
   );
 
   if (Number(consumed) !== 1) {
@@ -229,6 +319,10 @@ export async function verifyEnteredOtp(
       success: false,
       message: 'No active OTP found or it has expired. Please request a new verification code.',
     };
+  }
+
+  if (pendingDispatchMarkers.get(normalizedEmail) === storedHash) {
+    pendingDispatchMarkers.delete(normalizedEmail);
   }
 
   return {
@@ -251,16 +345,29 @@ export async function hasActiveOtp(email: string): Promise<boolean> {
 }
 
 /**
- * Checks if an active OTP exists AND its current hash was successfully dispatched.
+ * Checks if an active OTP exists AND its current hash was successfully dispatched (reconciling local pending markers).
  */
 export async function hasDispatchedOtp(email: string): Promise<boolean> {
   try {
-    const { otpKey, dispatchedKey } = otpRedisKeys(email);
+    const { normalizedEmail, otpKey, dispatchedKey } = otpRedisKeys(email);
     const [otpHash, dispatchedHash] = await Promise.all([
       redisClient.get(otpKey),
       redisClient.get(dispatchedKey),
     ]);
-    return Boolean(otpHash && dispatchedHash && otpHash === dispatchedHash);
+    if (!otpHash) {
+      return false;
+    }
+    if (dispatchedHash && otpHash === dispatchedHash) {
+      if (pendingDispatchMarkers.get(normalizedEmail) === otpHash) {
+        pendingDispatchMarkers.delete(normalizedEmail);
+      }
+      return true;
+    }
+    if (pendingDispatchMarkers.get(normalizedEmail) === otpHash) {
+      await markOtpDispatched(email, otpHash).catch(() => {});
+      return true;
+    }
+    return false;
   } catch {
     return false;
   }
@@ -276,18 +383,26 @@ export async function isEmailVerified(email: string): Promise<boolean> {
 }
 
 /**
- * Clears verified status once a booking completes so OTP verification stays single-use.
+ * Clears both verified and recently-consumed keys in a single Redis operation so verification stays single-use.
  */
 export async function consumeVerifiedEmail(email: string): Promise<void> {
   const { verifiedKey, recentlyVerifiedKey } = otpRedisKeys(email);
-  await redisClient.del(verifiedKey);
-  await redisClient.del(recentlyVerifiedKey);
+  await redisClient.del(verifiedKey, recentlyVerifiedKey);
+}
+
+/**
+ * Reads the current verification generation counter for fencing booking claims.
+ */
+export async function getVerificationGeneration(email: string): Promise<string> {
+  const { verifiedGenKey } = otpRedisKeys(email);
+  return (await redisClient.get(verifiedGenKey)) || '';
 }
 
 /**
  * Helper to manually mark email as verified (e.g. for testing / mocking).
  */
 export async function markEmailVerified(email: string): Promise<void> {
-  const normalizedEmail = email.toLowerCase().trim();
-  await redisClient.set(`verified_email:${normalizedEmail}`, 'true', 'EX', VERIFIED_TTL_SECONDS);
+  const { verifiedKey, verifiedGenKey } = otpRedisKeys(email);
+  await redisClient.set(verifiedKey, 'true', 'EX', VERIFIED_TTL_SECONDS);
+  await redisClient.incr(verifiedGenKey);
 }

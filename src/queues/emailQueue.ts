@@ -61,19 +61,21 @@ export async function enqueueOtpEmail(email: string, otp: string, name?: string)
  * Enqueues a notification email to the host when a lead is scheduled.
  */
 export async function enqueueLeadNotification(lead: {
+  enquiryId?: string;
   name: string;
   email: string;
   phone: string;
   reason: string;
 }) {
+  const { enquiryId, ...payload } = lead;
   const job = await emailQueue.add(
     'lead_notification',
     {
       type: 'lead_notification',
-      ...lead,
+      ...payload,
     },
     {
-      jobId: `lead:${lead.email}:${Date.now()}`,
+      jobId: enquiryId ? `lead:${enquiryId}` : `lead:${lead.email}:${Date.now()}`,
     }
   );
   return job.id;

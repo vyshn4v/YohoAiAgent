@@ -449,4 +449,59 @@ describe('Express REST API Endpoints', () => {
 
     expect(saveSpy).not.toHaveBeenCalled();
   });
+
+  it('reports confirmed booking when lock lease expires before save, while failing non-booking stale saves', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(sessionStore, 'getConversationSession').mockResolvedValue({
+      messages: [],
+      leadInfo: {},
+      isVerified: false,
+      updatedAt: Date.now(),
+    });
+    vi.spyOn(redisClient, 'eval').mockImplementation(async (script: any) => {
+      const s = String(script);
+      if (s.includes("'NX'") && s.includes('incr')) return 1 as any;
+      if (s.includes('-2')) return -1 as any; // Simulate lost lease right at session save
+      if (s.includes('pexpire') || s.includes('del')) return 1 as any;
+      return 1 as any;
+    });
+
+    vi.spyOn(agentGraph, 'invoke').mockResolvedValueOnce({
+      intent: 'schedule_enquiry',
+      confirmedEnquiryId: 'enq-stale-lease-1',
+      messages: [new AIMessage('Your email has been successfully verified! Booking confirmed.')],
+      leadInfo: { email: 'lease@example.com' },
+      isVerified: false,
+      uiAction: null,
+    } as any);
+
+    const bookingRes = await fetch(`${baseUrl}/api/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: '123456', conversationId: 'conv-stale-booking-1' }),
+    });
+    expect(bookingRes.status).toBe(200);
+    const bookingBody = await bookingRes.json();
+    expect(bookingBody.reply).toContain('Booking confirmed');
+    expect(warnSpy).toHaveBeenCalledWith(
+      expect.stringContaining('Session save rejected after booking confirmation due to stale lock')
+    );
+
+    vi.spyOn(agentGraph, 'invoke').mockResolvedValueOnce({
+      intent: 'greeting',
+      confirmedEnquiryId: null,
+      messages: [new AIMessage('Hello!')],
+      leadInfo: {},
+      isVerified: false,
+      uiAction: null,
+    } as any);
+
+    const nonBookingRes = await fetch(`${baseUrl}/api/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: 'hello', conversationId: 'conv-stale-nonbooking-1' }),
+    });
+    expect(nonBookingRes.status).toBe(500);
+  });
 });

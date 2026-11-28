@@ -234,7 +234,7 @@ describe('Decision AI & 4-Tier Model Routing', () => {
       vi.spyOn(otpService, 'isEmailVerified').mockResolvedValueOnce(false);
       vi.spyOn(otpService, 'hasDispatchedOtp').mockResolvedValueOnce(false);
       vi.spyOn(otpService, 'storeHashedOtp').mockResolvedValueOnce('hashed');
-      vi.spyOn(otpService, 'markOtpDispatched').mockResolvedValueOnce();
+      vi.spyOn(otpService, 'markOtpDispatched').mockResolvedValueOnce(true);
       vi.spyOn(emailQueue, 'enqueueOtpEmail').mockResolvedValueOnce('job-bob' as any);
 
       vi.spyOn(ChatOpenAI.prototype, 'withStructuredOutput').mockReturnValueOnce({
@@ -357,7 +357,7 @@ describe('Decision AI & 4-Tier Model Routing', () => {
         .mockResolvedValueOnce(true);
       vi.spyOn(otpService, 'storeHashedOtp').mockResolvedValueOnce('hashed-retry');
       const enqueueSpy = vi.spyOn(emailQueue, 'enqueueOtpEmail').mockResolvedValueOnce('job-retry' as any);
-      const markDispatchedSpy = vi.spyOn(otpService, 'markOtpDispatched').mockResolvedValueOnce();
+      const markDispatchedSpy = vi.spyOn(otpService, 'markOtpDispatched').mockResolvedValueOnce(true);
 
       vi.spyOn(ChatOpenAI.prototype, 'withStructuredOutput').mockReturnValue({
         invoke: vi.fn().mockResolvedValue({

@@ -7,6 +7,7 @@ import { createNodeLogger } from '../utils/nodeLogger.js';
 import { applySseCorsHeaders } from './corsConfig.js';
 import {
   getConversationSession,
+  logOrRethrowStaleSessionError,
   saveConversationSession,
   withConversationLock,
 } from './sessionStore.js';
@@ -76,6 +77,7 @@ export async function handleSseChatStream(
       let finalLeadInfo: LeadInfo = { ...session.leadInfo };
       let finalIsVerified = session.isVerified;
       let finalUiAction: Record<string, any> | null = null;
+      let confirmedEnquiryId: string | null = null;
 
       const stream = agentGraph.streamEvents(
         {
@@ -117,6 +119,9 @@ export async function handleSseChatStream(
           if (finalState?.leadInfo) finalLeadInfo = { ...finalLeadInfo, ...finalState.leadInfo };
           if (typeof finalState?.isVerified === 'boolean') finalIsVerified = finalState.isVerified;
           if (finalState?.uiAction !== undefined) finalUiAction = finalState.uiAction;
+          if (finalState?.confirmedEnquiryId !== undefined) {
+            confirmedEnquiryId = finalState.confirmedEnquiryId;
+          }
           if (finalState?.messages?.length > 0) {
             const lastMsg = finalState.messages[finalState.messages.length - 1];
             fullReply = extractConversationalReply(lastMsg.content);
@@ -133,12 +138,16 @@ export async function handleSseChatStream(
 
       // Avoid saving empty AIMessage("") turns when client disconnects before completion
       if (!isClientDisconnected && fullReply) {
-        await saveConversationSession(
-          conversationId,
-          [...updatedHistory, new AIMessage(fullReply)],
-          finalLeadInfo,
-          finalIsVerified
-        );
+        try {
+          await saveConversationSession(
+            conversationId,
+            [...updatedHistory, new AIMessage(fullReply)],
+            finalLeadInfo,
+            finalIsVerified
+          );
+        } catch (saveErr) {
+          logOrRethrowStaleSessionError(saveErr, conversationId, confirmedEnquiryId);
+        }
       }
 
       if (!isClientDisconnected) {
