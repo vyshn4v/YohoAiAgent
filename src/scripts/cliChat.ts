@@ -4,6 +4,7 @@ import { HumanMessage, AIMessage, BaseMessage } from '@langchain/core/messages';
 import { awaitAllCallbacks } from '@langchain/core/callbacks/promises';
 import { agentGraph } from '../agent/graph.js';
 import { LeadInfo } from '../agent/state.js';
+import { contentToString } from '../agent/utils/messageUtils.js';
 import { startEmailWorker } from '../workers/emailWorker.js';
 
 console.log('=================================================================');
@@ -65,10 +66,7 @@ async function promptUser() {
       }
 
       const lastAiMessage = result.messages[result.messages.length - 1];
-      const reply =
-        typeof lastAiMessage.content === 'string'
-          ? lastAiMessage.content
-          : JSON.stringify(lastAiMessage.content);
+      const reply = contentToString(lastAiMessage.content);
 
       history.push(new AIMessage(reply));
 

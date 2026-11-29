@@ -105,6 +105,7 @@ describe('LangGraph Agent Multi-Node Orchestration', () => {
       } as any);
 
     vi.spyOn(redisClient, 'get').mockResolvedValue(null);
+    vi.spyOn(redisClient, 'eval').mockResolvedValue(1 as any);
     vi.spyOn(otpService, 'storeHashedOtp').mockResolvedValue('fakehash');
     vi.spyOn(otpService, 'markOtpDispatched').mockResolvedValue(true);
     vi.spyOn(otpService, 'hasDispatchedOtp').mockResolvedValue(false);

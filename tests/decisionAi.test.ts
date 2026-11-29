@@ -236,6 +236,7 @@ describe('Decision AI & 4-Tier Model Routing', () => {
 
     it('resets isVerified on email change and verifies subsequent OTP regardless of action label', async () => {
       vi.spyOn(redisClient, 'get').mockResolvedValue(null);
+      vi.spyOn(redisClient, 'eval').mockResolvedValue(1 as any);
       vi.spyOn(otpService, 'isEmailVerified').mockResolvedValueOnce(false);
       vi.spyOn(otpService, 'hasDispatchedOtp').mockResolvedValueOnce(false);
       vi.spyOn(otpService, 'storeHashedOtp').mockResolvedValueOnce('hashed');
@@ -354,6 +355,7 @@ describe('Decision AI & 4-Tier Model Routing', () => {
     it('retries OTP dispatch when an active hash was not dispatched, but reuses after successful dispatch', async () => {
       vi.spyOn(console, 'error').mockImplementation(() => {});
       vi.spyOn(redisClient, 'get').mockResolvedValue(null);
+      vi.spyOn(redisClient, 'eval').mockResolvedValue(1 as any);
       vi.spyOn(otpService, 'isEmailVerified').mockResolvedValue(false);
 
       const activeMock = vi.spyOn(otpService, 'hasActiveOtp').mockResolvedValue(true);

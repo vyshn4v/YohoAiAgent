@@ -7,7 +7,7 @@ import {
   invokeModelWith404Fallback,
 } from '../llm/modelFactory.js';
 import { AgentStateType } from '../state.js';
-import { getLastUserMessage } from '../utils/messageUtils.js';
+import { contentToString, getLastUserMessage } from '../utils/messageUtils.js';
 
 /**
  * Node 2: Greeting Node (Small Model: gemini-flash-lite-latest)
@@ -35,8 +35,7 @@ Reply warmly in 1-2 short sentences; mention you can share Vyshnav's skills, pro
       runConfig
     );
 
-    const replyText =
-      typeof response.content === 'string' ? response.content : JSON.stringify(response.content);
+    const replyText = contentToString(response.content);
     log.done({ replyLen: replyText.length });
 
     return {

@@ -3,7 +3,8 @@ import { v4 as uuidv4 } from 'uuid';
 import { AIMessage, HumanMessage } from '@langchain/core/messages';
 import { agentGraph, GRAPH_RUN_NAME } from '../../agent/graph.js';
 import { extractConversationalReply } from '../../agent/utils/messageUtils.js';
-import { createNodeLogger } from '../../utils/nodeLogger.js';
+import { consumeRedisRateLimit } from '../../services/redisClient.js';
+import { createNodeLogger, formatErrorDetails } from '../../utils/nodeLogger.js';
 import {
   getConversationSession,
   logOrRethrowStaleSessionError,
@@ -16,31 +17,27 @@ const CONVERSATION_ID_PATTERN = /^[a-zA-Z0-9_-]{1,128}$/;
 const MAX_MESSAGE_LENGTH = 4000;
 const RATE_LIMIT_WINDOW_MS = 60_000;
 const RATE_LIMIT_MAX_REQUESTS = 30;
-const MAX_RATE_LIMIT_KEYS = 2000;
-const chatRateLimitBuckets = new Map<string, { count: number; resetAt: number }>();
 
-export function clearChatRateLimits(): void {
-  chatRateLimitBuckets.clear();
-}
-
-function checkChatRateLimit(req: Request, res: Response): boolean {
-  const clientIp = req.ip || req.socket?.remoteAddress || 'unknown';
-  const now = Date.now();
-  const existing = chatRateLimitBuckets.get(clientIp);
-  if (!existing || existing.resetAt <= now) {
-    if (chatRateLimitBuckets.size >= MAX_RATE_LIMIT_KEYS && !chatRateLimitBuckets.has(clientIp)) {
-      const oldest = chatRateLimitBuckets.keys().next();
-      if (!oldest.done) chatRateLimitBuckets.delete(oldest.value);
+async function checkChatRateLimit(req: Request, res: Response): Promise<boolean> {
+  const clientIp = (req.ip || req.socket?.remoteAddress || 'unknown').trim();
+  try {
+    const allowed = await consumeRedisRateLimit(
+      `rate_limit:chat:${clientIp}`,
+      RATE_LIMIT_MAX_REQUESTS,
+      RATE_LIMIT_WINDOW_MS
+    );
+    if (!allowed) {
+      res.status(429).json({ error: 'Too many requests. Please slow down and try again shortly.' });
+      return false;
     }
-    chatRateLimitBuckets.set(clientIp, { count: 1, resetAt: now + RATE_LIMIT_WINDOW_MS });
     return true;
-  }
-  if (existing.count >= RATE_LIMIT_MAX_REQUESTS) {
-    res.status(429).json({ error: 'Too many requests. Please slow down and try again shortly.' });
+  } catch (err) {
+    createNodeLogger('Server:RateLimit').warn('Redis rate-limit check failed', {
+      error: formatErrorDetails(err),
+    });
+    res.status(503).json({ error: 'Chat service temporarily unavailable. Please try again shortly.' });
     return false;
   }
-  existing.count += 1;
-  return true;
 }
 
 function validateChatMessage(raw: unknown, fieldLabel = 'Message string'): string | null {
@@ -76,7 +73,7 @@ export function createChatRouter(): Router {
   const router = Router();
 
   router.post('/api/chat/stream', async (req: Request, res: Response): Promise<void> => {
-    if (!checkChatRateLimit(req, res)) return;
+    if (!(await checkChatRateLimit(req, res))) return;
     const { message } = req.body ?? {};
     const msgError = validateChatMessage(message);
     if (msgError) {
@@ -94,7 +91,7 @@ export function createChatRouter(): Router {
   });
 
   router.get('/api/chat/stream', async (req: Request, res: Response): Promise<void> => {
-    if (!checkChatRateLimit(req, res)) return;
+    if (!(await checkChatRateLimit(req, res))) return;
     const message = req.query.message as string;
     const msgError = validateChatMessage(message, 'Query parameter "message"');
     if (msgError) {
@@ -114,7 +111,7 @@ export function createChatRouter(): Router {
   router.post('/api/chat', async (req: Request, res: Response): Promise<void> => {
     let log: ReturnType<typeof createNodeLogger> | undefined;
     try {
-      if (!checkChatRateLimit(req, res)) return;
+      if (!(await checkChatRateLimit(req, res))) return;
       const { message } = req.body ?? {};
 
       const msgError = validateChatMessage(message);

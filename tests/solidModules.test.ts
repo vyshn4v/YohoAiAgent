@@ -188,88 +188,32 @@ describe('SOLID Module Unit Tests', () => {
       expect(loaded.isVerified).toBe(true);
     });
 
-    it('falls back safely to in-memory storage when Redis errors', async () => {
+    it('throws when Redis session read or write fails instead of storing sessions in memory', async () => {
       vi.spyOn(console, 'warn').mockImplementation(() => {});
       vi.spyOn(redisClient, 'get').mockRejectedValue(new Error('Redis down'));
       vi.spyOn(redisClient, 'set').mockRejectedValue(new Error('Redis down'));
 
-      await saveConversationSession(
-        'sess-fallback',
-        [new HumanMessage('hi')],
-        { name: 'Bob' },
-        false
-      );
+      await expect(
+        saveConversationSession('sess-fail', [new HumanMessage('hi')], { name: 'Bob' }, false)
+      ).rejects.toThrow('Redis down');
+      await expect(getConversationSession('sess-fail')).rejects.toThrow('Redis down');
 
-      const loaded = await getConversationSession('sess-fallback');
-      expect(loaded.messages).toHaveLength(1);
-      expect(loaded.leadInfo.name).toBe('Bob');
-    });
-
-    it('evicts empty-string conversation IDs cleanly at fallback capacity', async () => {
-      vi.spyOn(console, 'warn').mockImplementation(() => {});
-      vi.spyOn(redisClient, 'set').mockRejectedValue(new Error('Redis down'));
-      vi.spyOn(redisClient, 'get').mockRejectedValue(new Error('Redis down'));
-
-      await saveConversationSession('', [new HumanMessage('empty-id')], {}, false);
-      for (let i = 1; i < 500; i++) {
-        await saveConversationSession(`cap-${i}`, [new HumanMessage(`m-${i}`)], {}, false);
+      const originalStatusDesc = Object.getOwnPropertyDescriptor(redisClient, 'status');
+      Object.defineProperty(redisClient, 'status', { value: 'end', configurable: true });
+      try {
+        await expect(
+          saveConversationSession('sess-end', [new HumanMessage('hi')], {}, false)
+        ).rejects.toThrow('Redis session store is unavailable.');
+        await expect(getConversationSession('sess-end')).rejects.toThrow(
+          'Redis session store is unavailable.'
+        );
+      } finally {
+        if (originalStatusDesc) {
+          Object.defineProperty(redisClient, 'status', originalStatusDesc);
+        } else {
+          delete (redisClient as any).status;
+        }
       }
-
-      // Adding the 501st key should evict the oldest key even when its ID is ""
-      await saveConversationSession('cap-500', [new HumanMessage('m-500')], {}, false);
-
-      const evicted = await getConversationSession('');
-      const retained = await getConversationSession('cap-1');
-      expect(evicted.messages).toEqual([]);
-      expect(retained.messages).toHaveLength(1);
-    });
-
-    it('reconciles pending local fallback with missing or older Redis reads and clears stale snapshots only after Redis save succeeds', async () => {
-      vi.spyOn(console, 'warn').mockImplementation(() => {});
-      const store = new Map<string, string>();
-      const setSpy = vi.spyOn(redisClient, 'set').mockRejectedValueOnce(new Error('Write offline'));
-      const getSpy = vi.spyOn(redisClient, 'get').mockImplementation(async (k: any) => store.get(String(k)) ?? null);
-
-      // 1. Outage write lands in pending fallback
-      await saveConversationSession('conv-rec', [new HumanMessage('fallback-turn')], { name: 'Ana' }, false);
-
-      // 2. Redis recovers for reads but has missing key -> reconciled session keeps fallback turn
-      const fromMissing = await getConversationSession('conv-rec');
-      expect(fromMissing.messages).toHaveLength(1);
-      expect(fromMissing.messages[0].content).toBe('fallback-turn');
-
-      // 3. Redis has older pre-outage snapshot -> reconciled session still keeps newer fallback turn
-      store.set(
-        'session:conv-rec',
-        JSON.stringify({
-          messages: [],
-          leadInfo: {},
-          isVerified: false,
-          updatedAt: fromMissing.updatedAt - 10_000,
-        })
-      );
-      const fromOlderRedis = await getConversationSession('conv-rec');
-      expect(fromOlderRedis.messages).toHaveLength(1);
-
-      // 4. Subsequent Redis write fails -> prior local snapshot is still preserved
-      setSpy.mockRejectedValueOnce(new Error('Still failing'));
-      await saveConversationSession('conv-rec', [new HumanMessage('fallback-turn-2')], { name: 'Ana' }, false);
-
-      // 5. Next Redis write succeeds -> clears local snapshot afterward so a later Redis read error does not revive old fallback data
-      setSpy.mockImplementation(async (k: any, v: any) => {
-        store.set(String(k), String(v));
-        return 'OK' as any;
-      });
-      await saveConversationSession(
-        'conv-rec',
-        [new HumanMessage('fallback-turn-2'), new AIMessage('Synced reply')],
-        { name: 'Ana' },
-        false
-      );
-
-      getSpy.mockRejectedValueOnce(new Error('Later read failure'));
-      const afterClearReadFail = await getConversationSession('conv-rec');
-      expect(afterClearReadFail.messages).toEqual([]);
     });
 
     it('serializes concurrent turns for the same conversationId with Redis lock and Lua release', async () => {
@@ -420,13 +364,10 @@ describe('SOLID Module Unit Tests', () => {
         expect(finalSession.messages[0].content).toBe('newer-turn');
         expect(mock.readKey('session_lock:conv-stale')).toBeNull();
 
-        // Exercise local fallback after stale save rejection to confirm stale-overwrite was never stored locally
+        // Confirm Redis failure propagates instead of falling back to any stale local copy
+        vi.spyOn(console, 'warn').mockImplementation(() => {});
         mock.getSpy.mockRejectedValueOnce(new Error('Redis read failed'));
-        const fallbackSession = await getConversationSession('conv-stale');
-        expect(
-          fallbackSession.messages.some((m) => String(m.content).includes('stale-overwrite'))
-        ).toBe(false);
-        expect(fallbackSession.messages).toEqual([]);
+        await expect(getConversationSession('conv-stale')).rejects.toThrow('Redis read failed');
 
         // Case 2: Matching lock token with incoming fence below saved fence
         let notifyFenceLocked!: () => void;

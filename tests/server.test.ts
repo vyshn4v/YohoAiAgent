@@ -1,17 +1,17 @@
-import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest';
 import { AIMessage } from '@langchain/core/messages';
 import { app } from '../src/server.js';
 import { agentGraph, GRAPH_RUN_NAME } from '../src/agent/graph.js';
 import * as ingestModule from '../src/scripts/ingestResumePdf.js';
 import { redisClient } from '../src/services/redisClient.js';
 import * as sessionStore from '../src/http/sessionStore.js';
-import { clearChatRateLimits } from '../src/http/routes/chatRoutes.js';
 import { Server } from 'http';
 
 describe('Express REST API Endpoints', () => {
   let server: Server;
   let baseUrl: string;
   const originalAdminApiKey = process.env.ADMIN_API_KEY;
+  const rateCounts = new Map<string, number>();
 
   beforeAll(async () => {
     await new Promise<void>((resolve) => {
@@ -23,13 +23,26 @@ describe('Express REST API Endpoints', () => {
     });
   });
 
+  beforeEach(() => {
+    rateCounts.clear();
+    vi.spyOn(redisClient, 'eval').mockImplementation(async (script: any, numKeys: any, ...rest: any[]) => {
+      const s = String(script);
+      if (s.includes('pexpire') && s.includes("'incr'")) {
+        const key = String(rest[0] || '');
+        const next = (rateCounts.get(key) || 0) + 1;
+        rateCounts.set(key, next);
+        return next as any;
+      }
+      return 1 as any;
+    });
+  });
+
   afterEach(() => {
     if (originalAdminApiKey === undefined) {
       delete process.env.ADMIN_API_KEY;
     } else {
       process.env.ADMIN_API_KEY = originalAdminApiKey;
     }
-    clearChatRateLimits();
     vi.restoreAllMocks();
   });
 
@@ -294,7 +307,7 @@ describe('Express REST API Endpoints', () => {
     expect(data.intent).toBe('profile_query');
   });
 
-  it('enforces per-IP rate limiting on chat routes with 429', async () => {
+  it('enforces Redis-backed per-IP rate limiting on chat routes with 429 and returns 503 when Redis fails', async () => {
     for (let i = 0; i < 30; i++) {
       const ok = await fetch(`${baseUrl}/api/chat`, {
         method: 'POST',
@@ -310,6 +323,15 @@ describe('Express REST API Endpoints', () => {
       body: JSON.stringify({ message: 'hi', conversationId: 'rate-limit-1' }),
     });
     expect(throttled.status).toBe(429);
+
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.spyOn(redisClient, 'eval').mockRejectedValueOnce(new Error('Redis rate limiter offline'));
+    const unavailable = await fetch(`${baseUrl}/api/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: 'hi', conversationId: 'rate-limit-2' }),
+    });
+    expect(unavailable.status).toBe(503);
   });
 
   it('requires ADMIN_API_KEY on GET /api/enquiries and POST /api/ingest and batches enquiry reads', async () => {

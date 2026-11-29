@@ -12,6 +12,7 @@ import {
 import * as pgVectorService from '../src/services/pgVectorService.js';
 import * as otpService from '../src/services/otpService.js';
 import * as emailQueue from '../src/queues/emailQueue.js';
+import { redisClient } from '../src/services/redisClient.js';
 import {
   createNodeLogger,
   formatErrorDetails,
@@ -202,6 +203,7 @@ describe('Node Logging & Failure Diagnostics', () => {
     const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
     const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
 
+    vi.spyOn(redisClient, 'eval').mockResolvedValue(1 as any);
     vi.spyOn(otpService, 'isEmailVerified').mockResolvedValueOnce(false);
     vi.spyOn(otpService, 'hasDispatchedOtp').mockResolvedValueOnce(false);
     vi.spyOn(otpService, 'storeHashedOtp').mockResolvedValueOnce('hashed');

@@ -11,7 +11,7 @@ import {
 import { createNodeLogger, NodeLogger } from '../../utils/nodeLogger.js';
 import { getGreetingSmallModel } from '../llm/modelFactory.js';
 import { AgentStateType, LeadInfo } from '../state.js';
-import { getLastUserMessage, parseToolOutput } from '../utils/messageUtils.js';
+import { contentToString, getLastUserMessage, parseToolOutput } from '../utils/messageUtils.js';
 
 type RequiredLeadField = 'name' | 'email' | 'phone' | 'reason';
 
@@ -279,10 +279,7 @@ export async function scheduleEnquiryNode(
     const extractor = getGreetingSmallModel(0).withStructuredOutput(contactSchema);
     const conversationContext = state.messages
       .map(
-        (m) =>
-          `${m._getType() === 'human' ? 'User' : 'Assistant'}: ${
-            typeof m.content === 'string' ? m.content : JSON.stringify(m.content)
-          }`
+        (m) => `${m._getType() === 'human' ? 'User' : 'Assistant'}: ${contentToString(m.content)}`
       )
       .join('\n');
     const extractionPrompt = `Extract the visitor's own contact details (name, email, phone, reason) from the conversation below, and extract otp ONLY if a 6-digit OTP appears in the LATEST user message (never copy an old OTP from earlier messages). Note: Vyshnav P C is the portfolio owner; if the visitor provides their own name when asked (even if it is Vyshnav), extract it as name.\n\n${
@@ -301,11 +298,7 @@ export async function scheduleEnquiryNode(
     const lastAssistantMsg = [...state.messages]
       .reverse()
       .find((m) => m._getType() === 'ai');
-    const lastAssistantText = lastAssistantMsg
-      ? typeof lastAssistantMsg.content === 'string'
-        ? lastAssistantMsg.content
-        : JSON.stringify(lastAssistantMsg.content)
-      : '';
+    const lastAssistantText = lastAssistantMsg ? contentToString(lastAssistantMsg.content) : '';
     const expectingOtp =
       Boolean(mergedLeadInfo.email) &&
       (state.uiAction?.type === 'otp_input' ||

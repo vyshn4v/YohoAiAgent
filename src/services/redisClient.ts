@@ -42,3 +42,26 @@ redisClient.on('error', (err: any) => {
 redisClient.on('connect', () => {
   console.log('[Redis] Connected successfully.');
 });
+
+const RATE_LIMIT_LUA = `
+  local count = redis.call('incr', KEYS[1])
+  if count == 1 then
+    redis.call('pexpire', KEYS[1], tonumber(ARGV[1]))
+  end
+  return count
+`;
+
+/**
+ * Atomically increments a Redis fixed-window counter and returns true if within maxRequests.
+ */
+export async function consumeRedisRateLimit(
+  key: string,
+  maxRequests: number,
+  windowMs: number
+): Promise<boolean> {
+  if (redisClient.status === 'end') {
+    throw new Error('Redis client is closed.');
+  }
+  const count = Number(await redisClient.eval(RATE_LIMIT_LUA, 1, key, String(windowMs)));
+  return count <= maxRequests;
+}

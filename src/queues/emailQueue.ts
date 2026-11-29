@@ -42,10 +42,22 @@ export const emailQueue = new Queue<EmailJobData>('email-queue', {
   },
 });
 
+export function otpJobIdFromHash(hashedOtp: string): string {
+  return `otp-${hashedOtp.slice(0, 24)}`;
+}
+
 /**
  * Enqueues an OTP delivery email job.
  */
-export async function enqueueOtpEmail(email: string, otp: string, name?: string) {
+export async function enqueueOtpEmail(
+  email: string,
+  otp: string,
+  name?: string,
+  hashedOtp?: string
+) {
+  const jobId = hashedOtp
+    ? otpJobIdFromHash(hashedOtp)
+    : `otp-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
   const job = await emailQueue.add(
     'send_otp',
     {
@@ -55,7 +67,7 @@ export async function enqueueOtpEmail(email: string, otp: string, name?: string)
       otp,
     },
     {
-      jobId: `otp-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`,
+      jobId,
     }
   );
   return job.id;
@@ -77,7 +89,12 @@ export async function enqueueLeadNotification(lead: {
   reason: string;
 }) {
   const { enquiryId, ...payload } = lead;
-  const stableJobId = enquiryId ? `lead-${enquiryId}` : `lead:${lead.email}:${Date.now()}`;
+  const fallbackEmailHash = crypto
+    .createHash('sha256')
+    .update(lead.email.toLowerCase().trim())
+    .digest('hex')
+    .slice(0, 12);
+  const stableJobId = enquiryId ? `lead-${enquiryId}` : `lead-${fallbackEmailHash}-${Date.now()}`;
 
   if (enquiryId && redisClient.status !== 'end') {
     try {

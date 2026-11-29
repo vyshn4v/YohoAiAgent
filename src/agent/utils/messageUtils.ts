@@ -3,6 +3,13 @@ import type { RunnableConfig } from '@langchain/core/runnables';
 import { isRunnableConfigLike } from 'langsmith/run_trees';
 
 /**
+ * Converts a LangChain message content value into a plain string.
+ */
+export function contentToString(content: unknown): string {
+  return typeof content === 'string' ? content : JSON.stringify(content);
+}
+
+/**
  * Safely parses JSON tool output strings, returning an error object when invalid JSON is returned.
  */
 export function parseToolOutput(res: unknown): Record<string, any> {
@@ -30,9 +37,7 @@ export function parseToolOutput(res: unknown): Record<string, any> {
 export function getLastUserMessage(messages: BaseMessage[]): string {
   for (let i = messages.length - 1; i >= 0; i--) {
     if (messages[i] instanceof HumanMessage || messages[i]._getType() === 'human') {
-      return typeof messages[i].content === 'string'
-        ? (messages[i].content as string)
-        : JSON.stringify(messages[i].content);
+      return contentToString(messages[i].content);
     }
   }
   return '';
@@ -53,10 +58,7 @@ export function buildDecisionInput(messages: BaseMessage[], lastUserMessage: str
 
   for (let i = lastHumanIdx >= 0 ? lastHumanIdx - 1 : messages.length - 1; i >= 0; i--) {
     if (messages[i] instanceof AIMessage || messages[i]._getType() === 'ai') {
-      const prevContent =
-        typeof messages[i].content === 'string'
-          ? (messages[i].content as string).trim()
-          : JSON.stringify(messages[i].content);
+      const prevContent = contentToString(messages[i].content).trim();
       if (prevContent) {
         return `Previous assistant message: "${prevContent}"\nLatest user message: "${lastUserMessage}"`;
       }
@@ -71,7 +73,7 @@ export function buildDecisionInput(messages: BaseMessage[], lastUserMessage: str
  * Unwraps structured `{ reply }` or `{ message }` JSON strings into plain conversational text.
  */
 export function extractConversationalReply(content: unknown): string {
-  let text = typeof content === 'string' ? content : JSON.stringify(content);
+  let text = contentToString(content);
 
   try {
     const parsed = JSON.parse(text.trim());

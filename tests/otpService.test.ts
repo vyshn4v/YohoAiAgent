@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { Redis } from 'ioredis';
+import { emailQueue } from '../src/queues/emailQueue.js';
 import {
   CONSUME_OTP_LUA,
   consumeVerifiedEmail,
@@ -10,7 +11,6 @@ import {
   isEmailVerified,
   markEmailVerified,
   markOtpDispatched,
-  recordPendingOtpDispatch,
   storeHashedOtp,
   verifyEnteredOtp,
 } from '../src/services/otpService.js';
@@ -374,20 +374,20 @@ describe('OTP Service', () => {
     expect(await isEmailVerified(testEmail)).toBe(true);
   });
 
-  it('distinguishes false dispatch-marker reconciliation from Redis errors in hasDispatchedOtp', async () => {
+  it('distinguishes false dispatch-marker reconciliation from Redis errors in hasDispatchedOtp via BullMQ Redis job', async () => {
     const hashA = await storeHashedOtp(testEmail, '111111');
-    recordPendingOtpDispatch(testEmail, hashA);
+    const getJobSpy = vi.spyOn(emailQueue, 'getJob').mockResolvedValue({ id: `otp-${hashA.slice(0, 24)}` } as any);
 
-    // Transient Redis write failure preserves pending marker so code A is still reusable
+    // Transient Redis write failure preserves code A reuse when BullMQ Redis holds the job
     evalSpy.mockRejectedValueOnce(new Error('Redis timeout'));
     expect(await hasDispatchedOtp(testEmail)).toBe(true);
 
-    // Restored Redis lets code A reconcile cleanly
+    // Restored Redis lets code A reconcile dispatchedKey cleanly
     expect(await hasDispatchedOtp(testEmail)).toBe(true);
+    expect(getJobSpy).toHaveBeenCalled();
 
     // If a concurrent resend replaces otpKey before reconciliation writes, false triggers re-read
     const hashA2 = await storeHashedOtp(testEmail, '222222');
-    recordPendingOtpDispatch(testEmail, hashA2);
     const hashB = hashOtp(testEmail, '333333');
     vi.spyOn(redisClient, 'get').mockImplementationOnce(async (key: any) =>
       String(key).startsWith('otp:') ? hashA2 : null
@@ -397,7 +397,6 @@ describe('OTP Service', () => {
     expect(await hasDispatchedOtp(testEmail)).toBe(false);
 
     // Once hashB itself is marked dispatched, re-read detects it as active & dispatched
-    recordPendingOtpDispatch(testEmail, hashA2);
     vi.spyOn(redisClient, 'get').mockImplementationOnce(async (key: any) =>
       String(key).startsWith('otp:') ? hashA2 : null
     );

@@ -112,6 +112,15 @@ function createToolRedisMock() {
       return 1 as any;
     }
 
+    if (s.includes('pexpire') && s.includes("'incr'")) {
+      const [rateKey] = keys;
+      const [windowMs] = args;
+      const next = Number(store.get(rateKey) || '0') + 1;
+      store.set(rateKey, String(next));
+      ttls.set(rateKey, Math.ceil(Number(windowMs) / 1000));
+      return next as any;
+    }
+
     return 1 as any;
   });
 
@@ -137,6 +146,7 @@ describe('Agent Tools', () => {
 
   describe('sendVerificationOtpTool', () => {
     it('should generate OTP, store in Redis, enqueue BullMQ email job, and mark dispatched', async () => {
+      createToolRedisMock();
       const storeSpy = vi.spyOn(otpService, 'storeHashedOtp').mockResolvedValue('hash123');
       const queueSpy = vi.spyOn(emailQueue, 'enqueueOtpEmail').mockResolvedValue('job-1' as any);
       const dispatchSpy = vi.spyOn(otpService, 'markOtpDispatched').mockResolvedValue(true);
@@ -150,7 +160,7 @@ describe('Agent Tools', () => {
       expect(parsed.status).toBe('sent');
       expect(parsed.message).toContain('6-digit verification code has been dispatched');
       expect(storeSpy).toHaveBeenCalledWith('test@domain.com', expect.any(String));
-      expect(queueSpy).toHaveBeenCalledWith('test@domain.com', expect.any(String), 'Alex');
+      expect(queueSpy).toHaveBeenCalledWith('test@domain.com', expect.any(String), 'Alex', 'hash123');
       expect(dispatchSpy).toHaveBeenCalledWith('test@domain.com', 'hash123');
     });
 
@@ -164,6 +174,7 @@ describe('Agent Tools', () => {
         return h;
       });
       const enqueueSpy = vi.spyOn(emailQueue, 'enqueueOtpEmail').mockResolvedValue('job-ok' as any);
+      vi.spyOn(emailQueue.emailQueue, 'getJob').mockResolvedValueOnce({ id: 'otp-ok' } as any);
       const dispatchSpy = vi
         .spyOn(otpService, 'markOtpDispatched')
         .mockRejectedValueOnce(new Error('Marker write failed 1'))
@@ -184,8 +195,30 @@ describe('Agent Tools', () => {
       expect(await otpService.hasDispatchedOtp(email)).toBe(true);
     });
 
+    it('enforces Redis-backed per-email OTP rate limiting across rapid requests', async () => {
+      vi.spyOn(console, 'warn').mockImplementation(() => {});
+      createToolRedisMock();
+      vi.spyOn(otpService, 'storeHashedOtp').mockResolvedValue('hash-rate');
+      vi.spyOn(emailQueue, 'enqueueOtpEmail').mockResolvedValue('job-rate' as any);
+      vi.spyOn(otpService, 'markOtpDispatched').mockResolvedValue(true);
+
+      for (let i = 0; i < 5; i++) {
+        const ok = JSON.parse(
+          await sendVerificationOtpTool.invoke({ email: 'flood@domain.com', name: 'Alex' })
+        );
+        expect(ok.status).toBe('sent');
+      }
+
+      const throttled = JSON.parse(
+        await sendVerificationOtpTool.invoke({ email: 'flood@domain.com', name: 'Alex' })
+      );
+      expect(throttled.status).toBe('error');
+      expect(throttled.message).toContain('Too many verification code requests');
+    });
+
     it('rolls back the stored OTP challenge if enqueueOtpEmail fails', async () => {
       vi.spyOn(console, 'error').mockImplementation(() => {});
+      createToolRedisMock();
       vi.spyOn(otpService, 'storeHashedOtp').mockResolvedValue('hash-fail');
       const rollbackSpy = vi.spyOn(otpService, 'rollbackOtpChallenge').mockResolvedValue();
       const dispatchSpy = vi.spyOn(otpService, 'markOtpDispatched').mockResolvedValue(true);
@@ -205,6 +238,7 @@ describe('Agent Tools', () => {
 
     it('reconciles against active challenge when markOtpDispatched returns false without prompting stale code', async () => {
       vi.spyOn(console, 'warn').mockImplementation(() => {});
+      createToolRedisMock();
       vi.spyOn(otpService, 'storeHashedOtp').mockResolvedValue('stale-hash');
       vi.spyOn(emailQueue, 'enqueueOtpEmail').mockResolvedValue('job-stale' as any);
       const dispatchSpy = vi.spyOn(otpService, 'markOtpDispatched').mockResolvedValue(false);
@@ -643,6 +677,17 @@ describe('Agent Tools', () => {
       const dedupedId = await emailQueue.enqueueLeadNotification(lead);
       expect(dedupedId).toBe('lead-enq-123');
       expect(addSpy).toHaveBeenCalledTimes(2);
+
+      // Fallback without enquiryId also avoids ':' so BullMQ never rejects custom jobId
+      addSpy.mockResolvedValueOnce({ id: 'lead-fallback' } as any);
+      await emailQueue.enqueueLeadNotification({
+        name: 'Bob',
+        email: 'bob@example.com',
+        phone: '+1 555-0200',
+        reason: 'Follow-up',
+      });
+      const lastJobOpts = addSpy.mock.calls[addSpy.mock.calls.length - 1]?.[2] as any;
+      expect(lastJobOpts.jobId).not.toContain(':');
     });
   });
 });

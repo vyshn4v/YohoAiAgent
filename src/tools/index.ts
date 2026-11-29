@@ -10,23 +10,18 @@ import {
   isEmailVerified,
   markOtpDispatched,
   otpRedisKeys,
-  recordPendingOtpDispatch,
   rollbackOtpChallenge,
   storeHashedOtp,
   verifyEnteredOtp,
 } from '../services/otpService.js';
 import { enqueueOtpEmail, enqueueLeadNotification } from '../queues/emailQueue.js';
-import { redisClient } from '../services/redisClient.js';
+import { consumeRedisRateLimit, redisClient } from '../services/redisClient.js';
 import { createNodeLogger } from '../utils/nodeLogger.js';
 
 const ENQUIRY_TTL_SECONDS = 86400 * 30; // 30 days
-const MAX_FALLBACK_CLAIMS = 500;
 const OTP_SEND_WINDOW_MS = 10 * 60 * 1000;
 const OTP_SEND_MAX_PER_EMAIL = 5;
 const emailBookingMutexes = new Map<string, Promise<void>>();
-const fallbackBookingClaims = new Map<string, BookingClaimRecord>();
-const fallbackRetryGrants = new Map<string, string>();
-const otpSendTimestamps = new Map<string, number[]>();
 
 interface BookingClaimRecord {
   enquiryId: string;
@@ -67,10 +62,6 @@ const INDEX_ENQUIRY_LUA = `
   return 1
 `;
 
-function claimStorageKey(normalizedEmail: string, grantId: string): string {
-  return `${normalizedEmail}:${grantId}`;
-}
-
 function bookingClaimMetaKey(normalizedEmail: string, grantId: string): string {
   return `booking_claim_meta:${normalizedEmail}:${grantId}`;
 }
@@ -100,39 +91,11 @@ function remainingClaimTtlSeconds(claim: BookingClaimRecord): number {
   return Math.max(1, Math.min(ENQUIRY_TTL_SECONDS, Math.ceil((claim.expiresAt - Date.now()) / 1000)));
 }
 
-function setBoundedEntry<V>(map: Map<string, V>, key: string, value: V): void {
-  if (map.size >= MAX_FALLBACK_CLAIMS && !map.has(key)) {
-    const oldest = map.keys().next();
-    if (!oldest.done) map.delete(oldest.value);
-  } else {
-    map.delete(key);
-  }
-  map.set(key, value);
-}
-
-function setFallbackClaim(normalizedEmail: string, claim: BookingClaimRecord): void {
-  const key = claimStorageKey(normalizedEmail, claim.verificationGen);
-  setBoundedEntry(fallbackBookingClaims, key, claim);
-  const retryKey = `${normalizedEmail}:${hashFingerprint(claim.fingerprint)}`;
-  if (!claim.completed) {
-    setBoundedEntry(fallbackRetryGrants, retryKey, claim.verificationGen);
-  } else {
-    fallbackRetryGrants.delete(retryKey);
-  }
-}
-
 async function clearBookingClaimState(
   normalizedEmail: string,
   grantId: string,
   fpHash?: string
 ): Promise<void> {
-  fallbackBookingClaims.delete(claimStorageKey(normalizedEmail, grantId));
-  if (fpHash) {
-    const retryMapKey = `${normalizedEmail}:${fpHash}`;
-    if (fallbackRetryGrants.get(retryMapKey) === grantId) {
-      fallbackRetryGrants.delete(retryMapKey);
-    }
-  }
   const keysToDelete = [
     bookingClaimMetaKey(normalizedEmail, grantId),
     bookingClaimJsonKey(normalizedEmail, grantId),
@@ -150,28 +113,20 @@ async function clearBookingClaimState(
 async function saveBookingClaimState(normalizedEmail: string, claim: BookingClaimRecord): Promise<void> {
   const ttl = remainingClaimTtlSeconds(claim);
   const fpHash = hashFingerprint(claim.fingerprint);
-  try {
-    await redisClient.set(
-      bookingClaimMetaKey(normalizedEmail, claim.verificationGen),
-      buildBookingClaimMeta(claim),
-      'EX',
-      ttl
-    );
-    await redisClient.set(
-      bookingClaimJsonKey(normalizedEmail, claim.verificationGen),
-      JSON.stringify(claim),
-      'EX',
-      ttl
-    );
-    if (claim.completed) {
-      await redisClient.del(bookingRetryKey(normalizedEmail, fpHash)).catch(() => {});
-      fallbackBookingClaims.delete(claimStorageKey(normalizedEmail, claim.verificationGen));
-      fallbackRetryGrants.delete(`${normalizedEmail}:${fpHash}`);
-    } else {
-      setFallbackClaim(normalizedEmail, claim);
-    }
-  } catch {
-    setFallbackClaim(normalizedEmail, claim);
+  await redisClient.set(
+    bookingClaimMetaKey(normalizedEmail, claim.verificationGen),
+    buildBookingClaimMeta(claim),
+    'EX',
+    ttl
+  );
+  await redisClient.set(
+    bookingClaimJsonKey(normalizedEmail, claim.verificationGen),
+    JSON.stringify(claim),
+    'EX',
+    ttl
+  );
+  if (claim.completed) {
+    await redisClient.del(bookingRetryKey(normalizedEmail, fpHash)).catch(() => {});
   }
 }
 
@@ -180,40 +135,15 @@ async function loadClaimByGrant(
   grantId: string
 ): Promise<BookingClaimRecord | null> {
   if (!grantId) return null;
-  const now = Date.now();
-  const mapKey = claimStorageKey(normalizedEmail, grantId);
-  let local = fallbackBookingClaims.get(mapKey) || null;
-  if (local && local.expiresAt <= now) {
-    fallbackBookingClaims.delete(mapKey);
-    local = null;
-  }
+  const raw = await redisClient.get(bookingClaimJsonKey(normalizedEmail, grantId));
+  if (!raw) return null;
 
-  let remote: BookingClaimRecord | null = null;
-  try {
-    const raw = await redisClient.get(bookingClaimJsonKey(normalizedEmail, grantId));
-    if (raw) {
-      const parsed = JSON.parse(raw) as BookingClaimRecord;
-      if (parsed && parsed.expiresAt > now) {
-        remote = parsed;
-      } else {
-        await clearBookingClaimState(normalizedEmail, grantId);
-      }
-    }
-  } catch {
-    // Fall back to local claim snapshot when Redis read is unavailable
+  const parsed = JSON.parse(raw) as BookingClaimRecord;
+  if (!parsed || parsed.expiresAt <= Date.now()) {
+    await clearBookingClaimState(normalizedEmail, grantId);
+    return null;
   }
-
-  if (!remote) return local;
-  if (!local) return remote;
-  if (local.enquiryId === remote.enquiryId) {
-    return {
-      ...remote,
-      persisted: remote.persisted || local.persisted,
-      notified: remote.notified || local.notified,
-      completed: remote.completed || local.completed,
-    };
-  }
-  return remote;
+  return parsed;
 }
 
 async function loadIncompleteClaimByFingerprint(
@@ -222,16 +152,10 @@ async function loadIncompleteClaimByFingerprint(
   currentGrant: string
 ): Promise<BookingClaimRecord | null> {
   const fpHash = hashFingerprint(fingerprint);
-  let retryGrantId = fallbackRetryGrants.get(`${normalizedEmail}:${fpHash}`) || '';
-  try {
-    const remoteGrant = await redisClient.get(bookingRetryKey(normalizedEmail, fpHash));
-    if (remoteGrant) retryGrantId = remoteGrant;
-  } catch {
-    // Fall back to local retry pointer
-  }
-
-  const candidateGrantId = retryGrantId || currentGrant;
+  const remoteGrant = await redisClient.get(bookingRetryKey(normalizedEmail, fpHash));
+  const candidateGrantId = remoteGrant || currentGrant;
   if (!candidateGrantId) return null;
+
   const claim = await loadClaimByGrant(normalizedEmail, candidateGrantId);
   if (!claim || claim.completed || claim.fingerprint !== fingerprint) {
     return null;
@@ -259,27 +183,11 @@ async function withEmailBookingLock<T>(normalizedEmail: string, fn: () => Promis
   }
 }
 
-function recordAndCheckOtpRateLimit(normalizedEmail: string): boolean {
-  const now = Date.now();
-  const windowStart = now - OTP_SEND_WINDOW_MS;
-  const recent = (otpSendTimestamps.get(normalizedEmail) || []).filter((ts) => ts > windowStart);
-  if (recent.length >= OTP_SEND_MAX_PER_EMAIL) {
-    otpSendTimestamps.set(normalizedEmail, recent);
-    return false;
-  }
-  recent.push(now);
-  setBoundedEntry(otpSendTimestamps, normalizedEmail, recent);
-  return true;
-}
-
 /**
- * Clears in-memory pending booking claims and OTP send rate limits (used in isolated tests).
+ * Clears in-process async mutex queues (used in isolated tests).
  */
 export function clearPendingBookingClaims(): void {
-  fallbackBookingClaims.clear();
-  fallbackRetryGrants.clear();
   emailBookingMutexes.clear();
-  otpSendTimestamps.clear();
 }
 
 /**
@@ -294,7 +202,12 @@ export const sendVerificationOtpTool = tool(
 
     try {
       const normalizedEmail = email.toLowerCase().trim();
-      if (!recordAndCheckOtpRateLimit(normalizedEmail)) {
+      const withinLimit = await consumeRedisRateLimit(
+        `rate_limit:otp:${normalizedEmail}`,
+        OTP_SEND_MAX_PER_EMAIL,
+        OTP_SEND_WINDOW_MS
+      );
+      if (!withinLimit) {
         log.warn('Blocked OTP dispatch due to per-email rate limit');
         return JSON.stringify({
           status: 'error',
@@ -308,13 +221,14 @@ export const sendVerificationOtpTool = tool(
 
       let jobId: string | undefined;
       try {
-        jobId = await enqueueOtpEmail(email, otp, name);
+        jobId = await enqueueOtpEmail(email, otp, name, storedHash);
       } catch (queueError) {
         await rollbackOtpChallenge(email, storedHash).catch(() => {});
         throw queueError;
       }
 
-      // Preserve queue acceptance on Redis errors, but reconcile against active challenge if marker returns false
+      // Preserve queue acceptance on Redis errors (BullMQ Redis holds the job for reconciliation),
+      // while checking boolean false separately so superseded sends never prompt stale codes
       let markerPersisted = false;
       let supersededDispatched: boolean | null = null;
       for (let attempt = 0; attempt < 2 && !markerPersisted; attempt++) {
@@ -327,8 +241,7 @@ export const sendVerificationOtpTool = tool(
           markerPersisted = true;
         } catch (markerError: any) {
           if (attempt === 1) {
-            recordPendingOtpDispatch(email, storedHash);
-            log.warn('OTP job accepted cleanly, but dispatch marker persistence failed; reconciling locally', {
+            log.warn('OTP job accepted in BullMQ Redis; dispatch marker write will reconcile on next check', {
               jobId,
               error: markerError?.message,
             });
@@ -574,7 +487,6 @@ export const scheduleEnquiryTool = tool(
               return parsedExisting;
             }
 
-            setFallbackClaim(normalizedEmail, candidateClaim);
             return candidateClaim;
           };
 
@@ -624,7 +536,6 @@ export const scheduleEnquiryTool = tool(
           );
 
           activeClaim = persistedClaim;
-          setFallbackClaim(normalizedEmail, activeClaim);
         }
 
         if (!activeClaim.notified) {
@@ -652,7 +563,6 @@ export const scheduleEnquiryTool = tool(
         try {
           await consumeVerifiedEmail(email, activeClaim.verificationGen);
         } catch (consumeError: any) {
-          setFallbackClaim(normalizedEmail, activeClaim);
           log.fail(consumeError, { step: 'consume_verified_email', enquiryId });
           return JSON.stringify({
             status: 'error',

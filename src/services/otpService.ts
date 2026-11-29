@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import { emailQueue, otpJobIdFromHash } from '../queues/emailQueue.js';
 import { redisClient } from './redisClient.js';
 
 const OTP_SECRET =
@@ -13,8 +14,6 @@ const VERIFIED_TTL_SECONDS = 3600; // 1 hour
 const VERIFIED_GEN_TTL_SECONDS = 86400 * 30; // Match 30-day booking claim lifetime
 const RECENT_CONSUMED_TTL_SECONDS = 10; // Grace window so concurrent replay does not wipe verified status
 const MAX_ATTEMPTS = 5;
-const MAX_PENDING_DISPATCH_MARKERS = 500;
-const pendingDispatchMarkers = new Map<string, string>();
 
 // Atomically write replacement OTP challenge, reset attempt counter, and clear prior state
 const STORE_OTP_LUA = `
@@ -156,7 +155,6 @@ export async function storeHashedOtp(email: string, otp: string): Promise<string
     otpRedisKeys(email);
   const hashed = hashOtp(normalizedEmail, otp);
 
-  pendingDispatchMarkers.delete(normalizedEmail);
   await redisClient.eval(
     STORE_OTP_LUA,
     5,
@@ -176,7 +174,7 @@ export async function storeHashedOtp(email: string, otp: string): Promise<string
  * Atomically records that this active OTP challenge hash was queued for delivery.
  */
 export async function markOtpDispatched(email: string, hashedOtp: string): Promise<boolean> {
-  const { normalizedEmail, otpKey, dispatchedKey } = otpRedisKeys(email);
+  const { otpKey, dispatchedKey } = otpRedisKeys(email);
   const updated = await redisClient.eval(
     MARK_OTP_DISPATCHED_LUA,
     2,
@@ -185,40 +183,14 @@ export async function markOtpDispatched(email: string, hashedOtp: string): Promi
     hashedOtp,
     String(OTP_TTL_SECONDS)
   );
-  if (Number(updated) === 1) {
-    if (pendingDispatchMarkers.get(normalizedEmail) === hashedOtp) {
-      pendingDispatchMarkers.delete(normalizedEmail);
-    }
-    return true;
-  }
-  return false;
-}
-
-/**
- * Tracks an accepted OTP dispatch in-process when Redis dispatch-marker persistence fails temporarily.
- */
-export function recordPendingOtpDispatch(email: string, hashedOtp: string): void {
-  const normalizedEmail = email.toLowerCase().trim();
-  if (
-    pendingDispatchMarkers.size >= MAX_PENDING_DISPATCH_MARKERS &&
-    !pendingDispatchMarkers.has(normalizedEmail)
-  ) {
-    const oldest = pendingDispatchMarkers.keys().next();
-    if (!oldest.done) pendingDispatchMarkers.delete(oldest.value);
-  } else {
-    pendingDispatchMarkers.delete(normalizedEmail);
-  }
-  pendingDispatchMarkers.set(normalizedEmail, hashedOtp);
+  return Number(updated) === 1;
 }
 
 /**
  * Removes an unsent OTP challenge only if it still holds the failed dispatch's hash.
  */
 export async function rollbackOtpChallenge(email: string, hashedOtp: string): Promise<void> {
-  const { normalizedEmail, otpKey, attemptsKey, dispatchedKey } = otpRedisKeys(email);
-  if (pendingDispatchMarkers.get(normalizedEmail) === hashedOtp) {
-    pendingDispatchMarkers.delete(normalizedEmail);
-  }
+  const { otpKey, attemptsKey, dispatchedKey } = otpRedisKeys(email);
   await redisClient.eval(ROLLBACK_OTP_LUA, 3, otpKey, attemptsKey, dispatchedKey, hashedOtp);
 }
 
@@ -296,10 +268,6 @@ export async function verifyEnteredOtp(
       exhausted ? '1' : '0'
     );
 
-    if (exhausted && pendingDispatchMarkers.get(normalizedEmail) === storedHash) {
-      pendingDispatchMarkers.delete(normalizedEmail);
-    }
-
     const remaining = MAX_ATTEMPTS - attempts;
     if (remaining <= 0) {
       return {
@@ -337,10 +305,6 @@ export async function verifyEnteredOtp(
     };
   }
 
-  if (pendingDispatchMarkers.get(normalizedEmail) === storedHash) {
-    pendingDispatchMarkers.delete(normalizedEmail);
-  }
-
   return {
     success: true,
     message: 'Email successfully verified! You may now finalize your meeting enquiry.',
@@ -361,11 +325,11 @@ export async function hasActiveOtp(email: string): Promise<boolean> {
 }
 
 /**
- * Checks if an active OTP exists AND its current hash was successfully dispatched (reconciling local pending markers).
+ * Checks if an active OTP exists AND its hash was dispatched (reconciling via BullMQ Redis job state if needed).
  */
 export async function hasDispatchedOtp(email: string): Promise<boolean> {
   try {
-    const { normalizedEmail, otpKey, dispatchedKey } = otpRedisKeys(email);
+    const { otpKey, dispatchedKey } = otpRedisKeys(email);
     const [otpHash, dispatchedHash] = await Promise.all([
       redisClient.get(otpKey),
       redisClient.get(dispatchedKey),
@@ -374,33 +338,28 @@ export async function hasDispatchedOtp(email: string): Promise<boolean> {
       return false;
     }
     if (dispatchedHash && otpHash === dispatchedHash) {
-      if (pendingDispatchMarkers.get(normalizedEmail) === otpHash) {
-        pendingDispatchMarkers.delete(normalizedEmail);
-      }
       return true;
     }
-    if (pendingDispatchMarkers.get(normalizedEmail) === otpHash) {
-      try {
-        const marked = await markOtpDispatched(email, otpHash);
-        if (marked) {
-          return true;
-        }
-        if (pendingDispatchMarkers.get(normalizedEmail) === otpHash) {
-          pendingDispatchMarkers.delete(normalizedEmail);
-        }
-        const [latestOtpHash, latestDispatchedHash] = await Promise.all([
-          redisClient.get(otpKey),
-          redisClient.get(dispatchedKey),
-        ]);
-        return Boolean(
-          latestOtpHash && latestDispatchedHash && latestOtpHash === latestDispatchedHash
-        );
-      } catch {
-        // Keep in-process pending marker intact on Redis write error so code A can still be reused
+    const queuedJob = await emailQueue.getJob(otpJobIdFromHash(otpHash)).catch(() => null);
+    if (!queuedJob) {
+      return false;
+    }
+    try {
+      const marked = await markOtpDispatched(email, otpHash);
+      if (marked) {
         return true;
       }
+      const [latestOtpHash, latestDispatchedHash] = await Promise.all([
+        redisClient.get(otpKey),
+        redisClient.get(dispatchedKey),
+      ]);
+      return Boolean(
+        latestOtpHash && latestDispatchedHash && latestOtpHash === latestDispatchedHash
+      );
+    } catch {
+      // BullMQ Redis confirms this challenge job was accepted even if marker write fails transiently
+      return true;
     }
-    return false;
   } catch {
     return false;
   }

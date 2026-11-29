@@ -7,7 +7,7 @@ import {
   invokeModelWith404Fallback,
 } from '../llm/modelFactory.js';
 import { AgentStateType } from '../state.js';
-import { getLastUserMessage } from '../utils/messageUtils.js';
+import { contentToString, getLastUserMessage } from '../utils/messageUtils.js';
 
 const INSUFFICIENT_CONTEXT_REPLY =
   "I don't have enough verified information in Vyshnav P C's knowledge base to answer that reliably. Would you like to schedule a call with him? Please share your name, email address, phone number, and reason for connecting.";
@@ -57,8 +57,7 @@ ${contextText}`;
       runConfig
     );
 
-    const replyText =
-      typeof response.content === 'string' ? response.content : JSON.stringify(response.content);
+    const replyText = contentToString(response.content);
     log.done({ replyLen: replyText.length, docs: docsCount });
 
     return {

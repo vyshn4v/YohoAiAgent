@@ -2,6 +2,7 @@ import { Worker, Job } from 'bullmq';
 import nodemailer, { type Transporter } from 'nodemailer';
 import { config } from '../config/index.js';
 import { createRedisConnection } from '../services/redisClient.js';
+import { hashOtp, markOtpDispatched } from '../services/otpService.js';
 import { EmailJobData } from '../queues/emailQueue.js';
 import { buildLeadNotificationEmail, buildOtpEmail } from './emailTemplates.js';
 
@@ -68,6 +69,8 @@ export function startEmailWorker(): Worker<EmailJobData> {
           to: email,
           ...template,
         });
+
+        await markOtpDispatched(email, hashOtp(email, otp)).catch(() => {});
 
         console.log(`[EmailWorker] OTP email delivered to ${email}. Message ID: ${info.messageId}`);
         const previewUrl = nodemailer.getTestMessageUrl(info);
