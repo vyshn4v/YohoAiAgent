@@ -22,6 +22,7 @@ import { createNodeLogger } from '../utils/nodeLogger.js';
 const ENQUIRY_TTL_SECONDS = 86400 * 30; // 30 days
 const OTP_SEND_WINDOW_MS = 10 * 60 * 1000;
 const OTP_SEND_MAX_PER_EMAIL = 5;
+// shortcut: single-process mutex serializes same-email bookings in this replica; CLAIM_BOOKING_LUA enforces Redis grant exclusivity across replicas
 const emailBookingMutexes = new Map<string, Promise<void>>();
 
 interface BookingClaimRecord {
@@ -51,6 +52,16 @@ const CLAIM_BOOKING_LUA = `
   redis.call('set', KEYS[4], ARGV[3], 'EX', tonumber(ARGV[4]))
   redis.call('set', KEYS[5], ARGV[1], 'EX', tonumber(ARGV[4]))
   return { 'CLAIMED', ARGV[3] }
+`;
+
+// Atomically update both claim keys and conditionally delete retry pointer on completion
+const SAVE_BOOKING_CLAIM_LUA = `
+  redis.call('set', KEYS[1], ARGV[1], 'EX', tonumber(ARGV[3]))
+  redis.call('set', KEYS[2], ARGV[2], 'EX', tonumber(ARGV[3]))
+  if ARGV[4] == '1' then
+    redis.call('del', KEYS[3])
+  end
+  return 1
 `;
 
 
@@ -105,21 +116,17 @@ async function clearBookingClaimState(
 async function saveBookingClaimState(normalizedEmail: string, claim: BookingClaimRecord): Promise<void> {
   const ttl = remainingClaimTtlSeconds(claim);
   const fpHash = hashFingerprint(claim.fingerprint);
-  await redisClient.set(
+  await redisClient.eval(
+    SAVE_BOOKING_CLAIM_LUA,
+    3,
     bookingClaimMetaKey(normalizedEmail, claim.verificationGen),
-    buildBookingClaimMeta(claim),
-    'EX',
-    ttl
-  );
-  await redisClient.set(
     bookingClaimJsonKey(normalizedEmail, claim.verificationGen),
+    bookingRetryKey(normalizedEmail, fpHash),
+    buildBookingClaimMeta(claim),
     JSON.stringify(claim),
-    'EX',
-    ttl
+    String(ttl),
+    claim.completed ? '1' : '0'
   );
-  if (claim.completed) {
-    await redisClient.del(bookingRetryKey(normalizedEmail, fpHash)).catch(() => {});
-  }
 }
 
 async function loadClaimByGrant(
@@ -157,7 +164,7 @@ async function loadIncompleteClaimByFingerprint(
 
 async function withEmailBookingLock<T>(normalizedEmail: string, fn: () => Promise<T>): Promise<T> {
   const prev = emailBookingMutexes.get(normalizedEmail) || Promise.resolve();
-  let release!: () => void;
+  let release: () => void = () => {};
   const current = new Promise<void>((resolve) => {
     release = resolve;
   });

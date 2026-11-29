@@ -84,8 +84,8 @@ describe('Decision AI & 4-Tier Model Routing', () => {
       expect(result.retrievedDocs).toEqual([]);
     });
 
-    it('should return empty docs cleanly when pgvector search throws an error', async () => {
-      vi.spyOn(console, 'warn').mockImplementation(() => {});
+    it('should propagate error when pgvector search throws instead of returning empty docs', async () => {
+      vi.spyOn(console, 'error').mockImplementation(() => {});
       vi.spyOn(pgVectorService, 'searchResumeChunks').mockRejectedValueOnce(
         new Error('DB connection lost')
       );
@@ -95,9 +95,7 @@ describe('Decision AI & 4-Tier Model Routing', () => {
         extractedKeywords: 'Neutrinos experience',
       };
 
-      const result = await pgVectorRetrieverNode(state as any);
-
-      expect(result.retrievedDocs).toEqual([]);
+      await expect(pgVectorRetrieverNode(state as any)).rejects.toThrow('DB connection lost');
     });
 
     it('returns an insufficient-context reply offering a call without hardcoded bio or LLM invocation when retrievedDocs is empty', async () => {

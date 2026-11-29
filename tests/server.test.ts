@@ -98,7 +98,7 @@ describe('Express REST API Endpoints', () => {
     expect(data.error).toBe('Message string is required.');
   });
 
-  it('validates conversationId across POST/GET chat routes before session lookup or SSE headers', async () => {
+  it('validates conversationId on POST chat routes before session lookup or SSE headers', async () => {
     const sessionGetSpy = vi.spyOn(sessionStore, 'getConversationSession');
     const lockSpy = vi.spyOn(sessionStore, 'withConversationLock');
 
@@ -126,15 +126,6 @@ describe('Express REST API Endpoints', () => {
       body: JSON.stringify({ message: 'a'.repeat(4001), conversationId: 'valid-conv-1' }),
     });
     expect(oversizedMessageRes.status).toBe(400);
-
-    const emptyQueryStream = await fetch(`${baseUrl}/api/chat/stream?message=hi&conversationId=`);
-    expect(emptyQueryStream.status).toBe(400);
-    expect(emptyQueryStream.headers.get('content-type')).not.toContain('text/event-stream');
-
-    const whitespaceQueryStream = await fetch(
-      `${baseUrl}/api/chat/stream?message=hi&conversationId=%20%20`
-    );
-    expect(whitespaceQueryStream.status).toBe(400);
 
     expect(sessionGetSpy).not.toHaveBeenCalled();
     expect(lockSpy).not.toHaveBeenCalled();
@@ -225,53 +216,9 @@ describe('Express REST API Endpoints', () => {
     expect(donePayload.reply).toBe('Hello from Yoho!');
   });
 
-  it('GET /api/chat/stream should stream SSE for native EventSource requests with subdomain CORS', async () => {
-    vi.spyOn(sessionStore, 'withConversationLock').mockImplementationOnce(async (_id, fn) => fn());
-    vi.spyOn(sessionStore, 'getConversationSession').mockResolvedValueOnce({
-      messages: [],
-      leadInfo: {},
-      isVerified: false,
-      updatedAt: Date.now(),
-    });
-    vi.spyOn(sessionStore, 'saveConversationSession').mockResolvedValueOnce();
-    vi.spyOn(agentGraph, 'streamEvents').mockImplementationOnce(async function* () {
-      yield { event: 'on_chain_start', metadata: { langgraph_node: 'decision_router' } } as any;
-      yield {
-        event: 'on_chain_end',
-        name: GRAPH_RUN_NAME,
-        data: {
-          output: {
-            intent: 'greeting',
-            leadInfo: {},
-            isVerified: false,
-            uiAction: null,
-            messages: [new AIMessage('Hi via GET SSE!')],
-          },
-        },
-      } as any;
-    } as any);
-
-    const res = await fetch(
-      `${baseUrl}/api/chat/stream?message=hi&conversationId=sse-session-2`,
-      {
-        headers: {
-          Origin: 'https://subdomain.mywebsite.org',
-        },
-      }
-    );
-
-    expect(res.status).toBe(200);
-    expect(res.headers.get('content-type')).toContain('text/event-stream');
-    expect(res.headers.get('access-control-allow-origin')).toBe(
-      'https://subdomain.mywebsite.org'
-    );
-
-    const reader = res.body?.getReader();
-    expect(reader).toBeDefined();
-    const { value } = await reader!.read();
-    const chunkText = new TextDecoder().decode(value);
-    expect(chunkText).toContain('event: status');
-    await reader?.cancel();
+  it('does not expose GET /api/chat/stream so chat messages stay out of URL query strings', async () => {
+    const res = await fetch(`${baseUrl}/api/chat/stream?message=secret&conversationId=sse-session-2`);
+    expect(res.status).toBe(404);
   });
 
   it('POST /api/chat should return agent reply and intent', async () => {

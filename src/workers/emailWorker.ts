@@ -3,7 +3,7 @@ import nodemailer, { type Transporter } from 'nodemailer';
 import { config } from '../config/index.js';
 import { createRedisConnection } from '../services/redisClient.js';
 import { hashOtp, markOtpDispatched } from '../services/otpService.js';
-import { EmailJobData } from '../queues/emailQueue.js';
+import { decryptOtpPayload, EmailJobData } from '../queues/emailQueue.js';
 import { buildLeadNotificationEmail, buildOtpEmail } from './emailTemplates.js';
 
 let transporterPromise: Promise<Transporter> | null = null;
@@ -62,7 +62,8 @@ export function startEmailWorker(): Worker<EmailJobData> {
       const mailer = await getTransporter();
 
       if (job.data.type === 'otp_email') {
-        const { email, name, otp } = job.data;
+        const { email, name, encryptedOtp } = job.data;
+        const otp = decryptOtpPayload(encryptedOtp);
         const template = buildOtpEmail({ name, otp });
         const info = await mailer.sendMail({
           from: config.smtp.from,

@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import dotenv from 'dotenv';
 
 const existingNodeEnv = process.env.NODE_ENV;
@@ -85,6 +86,19 @@ const providerConfigs: Record<string, { apiKey: string; model: string; baseUrl: 
 
 const activeLlmConfig = providerConfigs[resolvedProvider] || providerConfigs.openrouter;
 
+function resolveOtpSecret(): string {
+  if (process.env.OTP_SECRET) return process.env.OTP_SECRET;
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('FATAL: OTP_SECRET environment variable must be set in production.');
+  }
+  if (process.env.NODE_ENV !== 'test') {
+    console.warn(
+      '[Security] OTP_SECRET is not set; using an ephemeral startup secret. Set OTP_SECRET in .env before deploying or running standalone workers.'
+    );
+  }
+  return crypto.randomBytes(32).toString('hex');
+}
+
 export const config = {
   port: parseInt(process.env.PORT || '3000', 10),
   nodeEnv: process.env.NODE_ENV || 'development',
@@ -123,6 +137,7 @@ export const config = {
   },
 
   hostEmail: process.env.HOST_EMAIL || 'vyshnav@example.com',
+  otpSecret: resolveOtpSecret(),
 
   langsmith: langsmithConfig,
 

@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import { Queue } from 'bullmq';
+import { config } from '../config/index.js';
 import { createRedisConnection, redisClient } from '../services/redisClient.js';
 
 const LEAD_RECEIPT_TTL_SECONDS = 86400 * 30; // Match 30-day enquiry TTL without storing PII in receipt
@@ -9,7 +10,43 @@ export interface OtpEmailPayload {
   type: 'otp_email';
   email: string;
   name?: string;
-  otp: string;
+  encryptedOtp: string;
+}
+
+function otpCipherKey(): Buffer {
+  return crypto.createHash('sha256').update(config.otpSecret).digest();
+}
+
+/**
+ * Encrypts a short-lived OTP using AES-256-GCM before storing it inside BullMQ Redis job data.
+ */
+export function encryptOtpPayload(otp: string): string {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', otpCipherKey(), iv);
+  const encrypted = Buffer.concat([cipher.update(otp, 'utf8'), cipher.final()]);
+  const authTag = cipher.getAuthTag();
+  return `${iv.toString('hex')}.${authTag.toString('hex')}.${encrypted.toString('hex')}`;
+}
+
+/**
+ * Decrypts an AES-256-GCM encrypted OTP payload inside the email worker.
+ */
+export function decryptOtpPayload(payload: string): string {
+  const parts = payload.split('.');
+  if (parts.length !== 3) {
+    throw new Error('Invalid encrypted OTP job payload.');
+  }
+  const [ivHex, tagHex, dataHex] = parts;
+  const decipher = crypto.createDecipheriv(
+    'aes-256-gcm',
+    otpCipherKey(),
+    Buffer.from(ivHex, 'hex')
+  );
+  decipher.setAuthTag(Buffer.from(tagHex, 'hex'));
+  return Buffer.concat([
+    decipher.update(Buffer.from(dataHex, 'hex')),
+    decipher.final(),
+  ]).toString('utf8');
 }
 
 export interface LeadNotificationPayload {
@@ -64,7 +101,7 @@ export async function enqueueOtpEmail(
       type: 'otp_email',
       email,
       name,
-      otp,
+      encryptedOtp: encryptOtpPayload(otp),
     },
     {
       jobId,

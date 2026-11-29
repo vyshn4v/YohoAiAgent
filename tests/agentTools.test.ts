@@ -73,6 +73,23 @@ function createToolRedisMock() {
       return ['CLAIMED', claimJson] as any;
     }
 
+    if (s.includes("ARGV[4] == '1'")) {
+      const [metaKey, jsonKey, retryKey] = keys;
+      const [metaVal, claimJson, ttlSec, completedFlag] = args;
+      const ttlNum = Number(ttlSec);
+      if (!Number.isInteger(ttlNum) || ttlNum <= 0) {
+        throw new Error(`ERR invalid expire time in save claim: ${ttlSec}`);
+      }
+      store.set(metaKey, metaVal);
+      store.set(jsonKey, claimJson);
+      ttls.set(metaKey, ttlNum);
+      ttls.set(jsonKey, ttlNum);
+      if (completedFlag === '1') {
+        store.delete(retryKey);
+      }
+      return 1 as any;
+    }
+
     if (s.includes('currentGrant')) {
       const [verifiedKey, recentlyVerifiedKey, verifiedGenKey] = keys;
       const [expectedGrant] = args;
@@ -432,10 +449,15 @@ describe('Agent Tools', () => {
       seedVerifiedGrant(mock, email, 'grant-ckpt');
       const enqueueSpy = vi.spyOn(enquiryQueue, 'enqueueEnquiry').mockResolvedValue('job-ckpt' as any);
 
-      // Enqueue succeeds on Attempt 1, then Redis SET throws when saving persisted=true
-      const baseSet = mock.setSpy.getMockImplementation()!;
-      mock.setSpy.mockImplementationOnce(async () => {
-        throw new Error('Redis blip during checkpoint');
+      // Enqueue succeeds on Attempt 1, then atomic SAVE_BOOKING_CLAIM_LUA throws on checkpoint
+      const baseEval = mock.evalSpy.getMockImplementation()!;
+      let failCheckpointOnce = true;
+      mock.evalSpy.mockImplementation(async (...evalArgs: any[]) => {
+        if (failCheckpointOnce && String(evalArgs[0]).includes("ARGV[4] == '1'")) {
+          failCheckpointOnce = false;
+          throw new Error('Redis blip during checkpoint');
+        }
+        return baseEval(...(evalArgs as [any, any, ...any[]]));
       });
 
       const args = {
@@ -448,7 +470,6 @@ describe('Agent Tools', () => {
       const first = JSON.parse(await scheduleEnquiryTool.invoke(args));
       expect(first.status).toBe('error');
 
-      mock.setSpy.mockImplementation(baseSet);
       const second = JSON.parse(await scheduleEnquiryTool.invoke(args));
       expect(second.status).toBe('confirmed');
       expect(enqueueSpy).toHaveBeenCalledTimes(2);
@@ -716,6 +737,20 @@ describe('Agent Tools', () => {
       });
       const lastJobOpts = addSpy.mock.calls[addSpy.mock.calls.length - 1]?.[2] as any;
       expect(lastJobOpts.jobId).not.toContain(':');
+    });
+
+    it('encrypts OTP in BullMQ job payload instead of storing plaintext OTP in Redis', async () => {
+      const addSpy = vi
+        .spyOn(emailQueue.emailQueue, 'add')
+        .mockResolvedValueOnce({ id: 'otp-enc-1' } as any);
+
+      await emailQueue.enqueueOtpEmail('enc@example.com', '654321', 'Alice', 'hash-abc');
+
+      const jobData = addSpy.mock.calls[0]?.[1] as any;
+      expect(jobData.otp).toBeUndefined();
+      expect(typeof jobData.encryptedOtp).toBe('string');
+      expect(jobData.encryptedOtp).not.toContain('654321');
+      expect(emailQueue.decryptOtpPayload(jobData.encryptedOtp)).toBe('654321');
     });
   });
 });

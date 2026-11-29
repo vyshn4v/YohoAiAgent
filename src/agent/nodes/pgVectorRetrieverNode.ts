@@ -3,7 +3,7 @@ import { traceable } from 'langsmith/traceable';
 import { config } from '../../config/index.js';
 import { generateTextEmbedding } from '../../services/embeddingService.js';
 import { searchResumeChunks } from '../../services/pgVectorService.js';
-import { createNodeLogger, formatErrorDetails } from '../../utils/nodeLogger.js';
+import { createNodeLogger } from '../../utils/nodeLogger.js';
 import { AgentStateType, RetrievedDocument } from '../state.js';
 import { getLastUserMessage, invokeTraceable } from '../utils/messageUtils.js';
 
@@ -64,9 +64,8 @@ export async function pgVectorRetrieverNode(
       log.warn('pgvector returned 0 chunks');
     }
   } catch (err: any) {
-    log.warn('Vector search exception; returning empty context', {
-      error: formatErrorDetails(err),
-    });
+    log.fail(err, { step: 'vector_search' });
+    throw err;
   }
 
   log.done({ source: docSource, docs: retrievedDocs.length });

@@ -185,7 +185,7 @@ sequenceDiagram
 
 ## 6. Server-Sent Events (SSE) Streaming Protocol
 
-Real-time streaming is implemented via `POST /api/chat/stream` and `GET /api/chat/stream`.
+Real-time streaming is implemented via `POST /api/chat/stream` (using POST request bodies so user messages are not logged in URLs).
 
 ### Event Lifecycle
 

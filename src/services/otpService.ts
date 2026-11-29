@@ -1,14 +1,8 @@
 import crypto from 'crypto';
+import { config } from '../config/index.js';
 import { emailQueue, otpJobIdFromHash } from '../queues/emailQueue.js';
 import { redisClient } from './redisClient.js';
 
-const OTP_SECRET =
-  process.env.OTP_SECRET ||
-  (process.env.NODE_ENV === 'production'
-    ? (() => {
-        throw new Error('FATAL: OTP_SECRET environment variable must be set in production.');
-      })()
-    : 'agent_otp_secure_salt_key_2026');
 const OTP_TTL_SECONDS = 300; // 5 minutes
 const VERIFIED_TTL_SECONDS = 3600; // 1 hour
 const VERIFIED_GEN_TTL_SECONDS = 86400 * 30; // Match 30-day booking claim lifetime
@@ -142,7 +136,7 @@ export function generateOtp(): string {
 export function hashOtp(email: string, otp: string): string {
   const normalizedEmail = email.toLowerCase().trim();
   return crypto
-    .createHmac('sha256', OTP_SECRET)
+    .createHmac('sha256', config.otpSecret)
     .update(`${normalizedEmail}:${otp}`)
     .digest('hex');
 }

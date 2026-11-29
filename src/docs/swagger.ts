@@ -78,37 +78,6 @@ export const swaggerDocument = {
           },
         },
       },
-      get: {
-        tags: ['Chat & Agent (SSE Streaming)'],
-        summary: 'Stream AI agent response via GET SSE (for native browser EventSource)',
-        description:
-          'Enables native browser `new EventSource("http://.../api/chat/stream?message=hello")` without requiring external libraries on the frontend.',
-        parameters: [
-          {
-            name: 'message',
-            in: 'query',
-            required: true,
-            schema: { type: 'string' },
-            description: 'User message',
-            example: 'What are your core skills?',
-          },
-          {
-            name: 'conversationId',
-            in: 'query',
-            required: false,
-            schema: { type: 'string' },
-            description: 'Conversation session ID',
-          },
-        ],
-        responses: {
-          '200': {
-            description: 'Server-Sent Events stream',
-            content: {
-              'text/event-stream': {},
-            },
-          },
-        },
-      },
     },
     '/api/chat': {
       post: {

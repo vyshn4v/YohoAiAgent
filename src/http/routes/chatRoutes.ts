@@ -90,24 +90,6 @@ export function createChatRouter(): Router {
     await handleSseChatStream(req, res, message, convResult.value);
   });
 
-  router.get('/api/chat/stream', async (req: Request, res: Response): Promise<void> => {
-    if (!(await checkChatRateLimit(req, res))) return;
-    const message = req.query.message as string;
-    const msgError = validateChatMessage(message, 'Query parameter "message"');
-    if (msgError) {
-      res.status(400).json({ error: msgError });
-      return;
-    }
-
-    const convResult = validateConversationId(req.query.conversationId);
-    if (!convResult.valid) {
-      res.status(400).json({ error: convResult.error });
-      return;
-    }
-
-    await handleSseChatStream(req, res, message, convResult.value);
-  });
-
   router.post('/api/chat', async (req: Request, res: Response): Promise<void> => {
     let log: ReturnType<typeof createNodeLogger> | undefined;
     try {

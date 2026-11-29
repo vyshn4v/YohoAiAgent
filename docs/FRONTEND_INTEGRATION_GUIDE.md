@@ -31,7 +31,6 @@ User enters 6 digits ──► Auto-submits to /api/chat/stream ──► Meetin
 | Method | Endpoint | Description |
 | :--- | :--- | :--- |
 | `POST` | `/api/chat/stream` | Primary streaming endpoint (SSE). Accepts JSON body `{ message, conversationId }`. |
-| `GET` | `/api/chat/stream` | Browser `EventSource`-compatible stream (`?message=...&conversationId=...`). |
 | `POST` | `/api/chat` | Non-streaming JSON endpoint (also supports SSE if `Accept: text/event-stream` header is passed). |
 | `GET` | `/api/docs` | Interactive Swagger UI documentation with live schema explorer. |
 
