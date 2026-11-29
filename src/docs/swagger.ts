@@ -324,7 +324,7 @@ export const swaggerDocument = {
         security: [{ AdminApiKey: [] }],
         summary: 'List verified scheduled meeting enquiries',
         description:
-          'Fetches a paginated slice of confirmed consultation leads stored in Redis (`enquiries:list`) that have passed OTP email verification. Use the `page` (1-based, default `1`) and `limit` (1-100, default `50`) query parameters, and request subsequent pages when `hasMore` is `true` by passing `page=nextPage` (for example, `GET /api/enquiries?page=2&limit=50`).',
+          'Fetches a paginated slice of confirmed consultation leads stored permanently in PostgreSQL (`enquiries` table) that have passed OTP email verification. Use the `page` (1-based, default `1`) and `limit` (1-100, default `50`) query parameters, and request subsequent pages when `hasMore` is `true` by passing `page=nextPage` (for example, `GET /api/enquiries?page=2&limit=50`).',
         parameters: [
           {
             name: 'page',

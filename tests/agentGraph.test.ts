@@ -5,6 +5,7 @@ import { agentGraph } from '../src/agent/graph.js';
 import { getGoogleGenAiClient } from '../src/agent/nodes.js';
 import * as otpService from '../src/services/otpService.js';
 import * as emailQueue from '../src/queues/emailQueue.js';
+import * as enquiryQueue from '../src/queues/enquiryQueue.js';
 import * as pgVectorService from '../src/services/pgVectorService.js';
 import { redisClient } from '../src/services/redisClient.js';
 import { clearPendingBookingClaims } from '../src/tools/index.js';
@@ -183,13 +184,6 @@ describe('LangGraph Agent Multi-Node Orchestration', () => {
         store.set(retryKey, expectedGrant);
         return ['CLAIMED', claimJson] as any;
       }
-      if (s.includes("'lrem'")) {
-        const [, metaKey, jsonKey] = keys;
-        const [, , metaVal, claimJson] = args;
-        store.set(metaKey, metaVal);
-        store.set(jsonKey, claimJson);
-        return 1 as any;
-      }
       return 1 as any;
     });
 
@@ -200,9 +194,9 @@ describe('LangGraph Agent Multi-Node Orchestration', () => {
     vi.spyOn(otpService, 'isEmailVerified').mockResolvedValue(true);
     vi.spyOn(otpService, 'getVerificationGeneration').mockResolvedValue('grant-graph-1');
     vi.spyOn(otpService, 'consumeVerifiedEmail').mockResolvedValue(true);
-    const leadNotifySpy = vi
-      .spyOn(emailQueue, 'enqueueLeadNotification')
-      .mockResolvedValue('job-lead' as any);
+    const enqueueEnquirySpy = vi
+      .spyOn(enquiryQueue, 'enqueueEnquiry')
+      .mockResolvedValue('enquiry-job' as any);
 
     const result = await agentGraph.invoke({
       messages: [
@@ -221,7 +215,7 @@ describe('LangGraph Agent Multi-Node Orchestration', () => {
     const lastMsg = result.messages[result.messages.length - 1];
     const content = typeof lastMsg.content === 'string' ? lastMsg.content : '';
 
-    expect(leadNotifySpy).toHaveBeenCalledTimes(1);
+    expect(enqueueEnquirySpy).toHaveBeenCalledTimes(1);
     expect(content).toContain('successfully verified');
     expect(content).toContain('24 hours');
   });

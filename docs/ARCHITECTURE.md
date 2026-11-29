@@ -38,8 +38,10 @@ flowchart TD
     end
 
     subgraph DataLayer ["Data & Asynchronous Services"]
-        PgVectorDB[("PostgreSQL pgvector (resume_chunks)")]
-        RedisDB[("Redis (Sessions, OTPs, Bookings)")]
+        PgVectorDB[("PostgreSQL (resume_chunks & enquiries)")]
+        RedisDB[("Redis (Sessions, OTPs, Temp Claims, Rate Limits)")]
+        EnquiryQueue["BullMQ Enquiry Queue (src/queues/enquiryQueue.ts)"]
+        EnquiryWorker["Enquiry Worker (src/workers/enquiryWorker.ts)"]
         BullQueue["BullMQ Email Queue (src/queues/emailQueue.ts)"]
         Worker["Email Background Worker (src/workers/emailWorker.ts)"]
         SMTP["SMTP Mail Server (Nodemailer)"]
@@ -63,8 +65,11 @@ flowchart TD
     Scheduler --> Tools
     Tools -->|send_verification_otp| BullQueue
     Tools -->|verify_otp| RedisDB
-    Tools -->|schedule_enquiry| RedisDB
+    Tools -->|schedule_enquiry| EnquiryQueue
 
+    EnquiryQueue --> EnquiryWorker
+    EnquiryWorker --> PgVectorDB
+    EnquiryWorker --> BullQueue
     BullQueue --> Worker
     Worker --> SMTP
     LangGraphLayer -.-> RedisDB
@@ -82,7 +87,7 @@ The core intelligence is modeled as a stateful computational graph using **LangG
 2. **Greeting Node (`greeting_small_model`)**: Handles greetings fast without hitting PostgreSQL.
 3. **PostgreSQL Vector Retriever (`pgvector_retriever`)**: Embeds the query via `generateTextEmbedding` and runs cosine similarity search (`searchResumeChunks`) strictly against `resume_chunks` in PostgreSQL.
 4. **Knowledge Synthesizer (`knowledge_big_model`)**: Generates concise answers grounded strictly in retrieved `pgvector` chunks (returning an empty-context fallback prompt if no chunks exist).
-5. **Schedule Enquiry (`schedule_enquiry`)**: Extracts `name`, `email`, `phone`, `reason`, and `otp`, dispatching verification emails and persisting confirmed leads in Redis.
+5. **Schedule Enquiry (`schedule_enquiry`)**: Extracts `name`, `email`, `phone`, `reason`, and `otp`, dispatching verification emails and enqueueing confirmed leads via BullMQ (`enquiry-queue`) for durable persistence in PostgreSQL (`enquiries` table) and host notification.
 
 ### State Schema (`AgentStateType`)
 

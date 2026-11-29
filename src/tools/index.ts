@@ -14,7 +14,8 @@ import {
   storeHashedOtp,
   verifyEnteredOtp,
 } from '../services/otpService.js';
-import { enqueueOtpEmail, enqueueLeadNotification } from '../queues/emailQueue.js';
+import { enqueueOtpEmail } from '../queues/emailQueue.js';
+import { enqueueEnquiry } from '../queues/enquiryQueue.js';
 import { consumeRedisRateLimit, redisClient } from '../services/redisClient.js';
 import { createNodeLogger } from '../utils/nodeLogger.js';
 
@@ -52,15 +53,6 @@ const CLAIM_BOOKING_LUA = `
   return { 'CLAIMED', ARGV[3] }
 `;
 
-// Atomically deduplicate/insert enquiry ID in enquiries:list, trim list, and persist claim checkpoint
-const INDEX_ENQUIRY_LUA = `
-  redis.call('lrem', KEYS[1], 0, ARGV[1])
-  redis.call('lpush', KEYS[1], ARGV[1])
-  redis.call('ltrim', KEYS[1], 0, tonumber(ARGV[2]))
-  redis.call('set', KEYS[2], ARGV[3], 'EX', tonumber(ARGV[5]))
-  redis.call('set', KEYS[3], ARGV[4], 'EX', tonumber(ARGV[5]))
-  return 1
-`;
 
 function bookingClaimMetaKey(normalizedEmail: string, grantId: string): string {
   return `booking_claim_meta:${normalizedEmail}:${grantId}`;
@@ -393,14 +385,8 @@ export const scheduleEnquiryTool = tool(
 
         // Reconcile/resume incomplete bookings for this fingerprint before returning unverified
         if (retryClaim) {
-          if (retryClaim.persisted) {
-            const existingEnquiry = await redisClient.get(`enquiry:${retryClaim.enquiryId}`);
-            if (existingEnquiry) {
-              activeClaim = retryClaim;
-            } else {
-              await clearBookingClaimState(normalizedEmail, retryClaim.verificationGen, fpHash);
-            }
-          } else if (verified && currentGen && retryClaim.verificationGen === currentGen) {
+          if (retryClaim.persisted || (verified && currentGen)) {
+            // Either enquiry job was already enqueued, or this previously-authorized incomplete claim is retrying while verified
             activeClaim = retryClaim;
           } else if (!verified) {
             await clearBookingClaimState(normalizedEmail, retryClaim.verificationGen, fpHash);
@@ -477,23 +463,13 @@ export const scheduleEnquiryTool = tool(
                   message: 'This email verification was already claimed by another booking. Please request a new verification code.',
                 });
               }
-              if (parsedExisting.persisted) {
-                const existingEnquiry = await redisClient.get(`enquiry:${parsedExisting.enquiryId}`);
-                if (!existingEnquiry) {
-                  await clearBookingClaimState(normalizedEmail, currentGen, fpHash);
-                  return 'RETRY_CLAIM';
-                }
-              }
               return parsedExisting;
             }
 
             return candidateClaim;
           };
 
-          let claimResult = await attemptClaim();
-          if (claimResult === 'RETRY_CLAIM') {
-            claimResult = await attemptClaim();
-          }
+          const claimResult = await attemptClaim();
           if (typeof claimResult === 'string') {
             return claimResult;
           }
@@ -503,60 +479,26 @@ export const scheduleEnquiryTool = tool(
         const enquiryId = activeClaim.enquiryId;
 
         if (!activeClaim.persisted) {
-          const ttl = remainingClaimTtlSeconds(activeClaim);
-          const enquiryData = {
-            id: enquiryId,
-            name: name.trim(),
-            email: email.trim(),
-            phone: phone.trim(),
-            reason: reason.trim(),
-            createdAt: new Date().toISOString(),
-            status: 'confirmed',
-          };
-
-          await redisClient.set(
-            `enquiry:${enquiryId}`,
-            JSON.stringify(enquiryData),
-            'EX',
-            ttl
-          );
-
-          const persistedClaim: BookingClaimRecord = { ...activeClaim, persisted: true };
-          await redisClient.eval(
-            INDEX_ENQUIRY_LUA,
-            3,
-            'enquiries:list',
-            bookingClaimMetaKey(normalizedEmail, persistedClaim.verificationGen),
-            bookingClaimJsonKey(normalizedEmail, persistedClaim.verificationGen),
-            enquiryId,
-            '999',
-            buildBookingClaimMeta(persistedClaim),
-            JSON.stringify(persistedClaim),
-            String(ttl)
-          );
-
-          activeClaim = persistedClaim;
-        }
-
-        if (!activeClaim.notified) {
+          // Enqueue job: worker writes to Postgres and notifies the host (both idempotent on retry)
           try {
-            await enqueueLeadNotification({
+            await enqueueEnquiry({
               enquiryId,
               name: name.trim(),
               email: email.trim(),
               phone: phone.trim(),
               reason: reason.trim(),
+              createdAt: new Date().toISOString(),
             });
-          } catch (notifyError: any) {
-            log.fail(notifyError, { step: 'enqueue_lead_notification', enquiryId });
+          } catch (enqueueError: any) {
+            log.fail(enqueueError, { step: 'enqueue_enquiry', enquiryId });
             return JSON.stringify({
               status: 'error',
               enquiryId,
-              message: `Failed to enqueue lead notification: ${notifyError.message}`,
+              message: `Failed to enqueue enquiry: ${enqueueError.message}`,
             });
           }
 
-          activeClaim = { ...activeClaim, notified: true };
+          activeClaim = { ...activeClaim, persisted: true, notified: true };
           await saveBookingClaimState(normalizedEmail, activeClaim);
         }
 

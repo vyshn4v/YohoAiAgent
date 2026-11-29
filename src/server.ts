@@ -4,9 +4,10 @@ import { config } from './config/index.js';
 import { corsOptions } from './http/corsConfig.js';
 import { createChatRouter } from './http/routes/chatRoutes.js';
 import { createSystemRouter } from './http/routes/systemRoutes.js';
+import { initEnquiryTable } from './services/enquiryService.js';
 import { closePgPool } from './services/pgVectorService.js';
 import { redisClient } from './services/redisClient.js';
-import { startEmailWorker } from './workers/emailWorker.js';
+import { ActiveWorkers, startAllWorkers, stopAllWorkers } from './workers/index.js';
 
 export const app = express();
 
@@ -15,15 +16,19 @@ app.use(express.json());
 app.use(createSystemRouter());
 app.use(createChatRouter());
 
-let emailWorker: ReturnType<typeof startEmailWorker> | null = null;
+let workers: ActiveWorkers | null = null;
 
-// Start BullMQ background email worker alongside server in non-test environments
+// Initialize PostgreSQL schema and BullMQ background workers in non-test environments
+if (process.env.NODE_ENV !== 'test') {
+  void initEnquiryTable();
+}
+
 if (process.env.NODE_ENV !== 'test' && !process.env.DISABLE_WORKER) {
   try {
-    emailWorker = startEmailWorker();
-    console.log('[Server] Background BullMQ email worker started.');
+    workers = startAllWorkers();
+    console.log('[Server] Background BullMQ email & enquiry workers started.');
   } catch (err: any) {
-    console.warn('[Server] Could not initialize BullMQ worker (Redis may be offline):', err.message);
+    console.warn('[Server] Could not initialize BullMQ workers (Redis may be offline):', err.message);
   }
 }
 
@@ -43,7 +48,7 @@ if (process.env.NODE_ENV !== 'test') {
 
   const shutdown = async () => {
     await new Promise<void>((resolve) => server.close(() => resolve()));
-    await emailWorker?.close().catch(() => {});
+    await stopAllWorkers(workers);
     await closePgPool().catch(() => {});
     await redisClient.quit().catch(() => {});
     process.exit(0);

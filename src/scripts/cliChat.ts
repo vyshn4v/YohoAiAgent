@@ -5,7 +5,7 @@ import { awaitAllCallbacks } from '@langchain/core/callbacks/promises';
 import { agentGraph } from '../agent/graph.js';
 import { LeadInfo } from '../agent/state.js';
 import { contentToString } from '../agent/utils/messageUtils.js';
-import { startEmailWorker } from '../workers/emailWorker.js';
+import { startAllWorkers } from '../workers/index.js';
 
 console.log('=================================================================');
 console.log('🤖 Yoho - AI Portfolio Agent CLI Tester');
@@ -13,11 +13,11 @@ console.log('Chat with Yoho (Vyshnav\'s AI agent) directly in your terminal.');
 console.log('Type "exit" or "quit" to leave.');
 console.log('=================================================================\n');
 
-// Start worker for immediate local testing if Redis is available
+// Start workers for immediate local testing if Redis/Postgres are available
 try {
-  startEmailWorker();
+  startAllWorkers();
 } catch (e: any) {
-  console.log('[Notice] Worker skipped in CLI mode:', e.message);
+  console.log('[Notice] Workers skipped in CLI mode:', e.message);
 }
 
 const conversationId = uuidv4();

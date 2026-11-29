@@ -5,6 +5,7 @@ import { agentGraph, GRAPH_RUN_NAME } from '../src/agent/graph.js';
 import * as ingestModule from '../src/scripts/ingestResumePdf.js';
 import { redisClient } from '../src/services/redisClient.js';
 import * as sessionStore from '../src/http/sessionStore.js';
+import * as enquiryService from '../src/services/enquiryService.js';
 import { Server } from 'http';
 
 describe('Express REST API Endpoints', () => {
@@ -334,7 +335,7 @@ describe('Express REST API Endpoints', () => {
     expect(unavailable.status).toBe(503);
   });
 
-  it('requires ADMIN_API_KEY on GET /api/enquiries and POST /api/ingest and batches enquiry reads', async () => {
+  it('requires ADMIN_API_KEY on GET /api/enquiries and POST /api/ingest and reads enquiries from Postgres', async () => {
     delete process.env.ADMIN_API_KEY;
     const unconfiguredRes = await fetch(`${baseUrl}/api/enquiries`);
     expect(unconfiguredRes.status).toBe(503);
@@ -348,21 +349,27 @@ describe('Express REST API Endpoints', () => {
     });
     expect(wrongKeyRes.status).toBe(401);
 
-    vi.spyOn(redisClient, 'llen').mockResolvedValueOnce(2);
-    vi.spyOn(redisClient, 'lrange').mockResolvedValueOnce(['id-1', 'id-2']);
-    const mgetSpy = vi
-      .spyOn(redisClient, 'mget')
-      .mockResolvedValueOnce([
-        JSON.stringify({ id: 'id-1', name: 'Alice' }),
-        null,
-      ]);
+    const listSpy = vi.spyOn(enquiryService, 'listEnquiries').mockResolvedValueOnce({
+      enquiries: [
+        {
+          id: 'id-1',
+          name: 'Alice',
+          email: 'alice@example.com',
+          phone: '+1 555-0100',
+          reason: 'AI architecture consultation',
+          status: 'confirmed',
+          createdAt: '2026-11-29T10:00:00.000Z',
+        },
+      ],
+      total: 1,
+    });
 
     const okRes = await fetch(`${baseUrl}/api/enquiries`, {
       headers: { 'x-api-key': 'super-secret-admin-key' },
     });
     expect(okRes.status).toBe(200);
     const body = await okRes.json();
-    expect(mgetSpy).toHaveBeenCalledWith(['enquiry:id-1', 'enquiry:id-2']);
+    expect(listSpy).toHaveBeenCalledWith(1, 50);
     expect(body.count).toBe(1);
     expect(body.page).toBe(1);
     expect(body.limit).toBe(50);
@@ -389,19 +396,36 @@ describe('Express REST API Endpoints', () => {
       'x-api-key'
     );
 
-    vi.spyOn(redisClient, 'llen').mockResolvedValueOnce(5);
-    const lrangeSpy = vi.spyOn(redisClient, 'lrange').mockResolvedValueOnce(['id-3', 'id-4']);
-    vi.spyOn(redisClient, 'mget').mockResolvedValueOnce([
-      JSON.stringify({ id: 'id-3', name: 'Carol' }),
-      JSON.stringify({ id: 'id-4', name: 'Dave' }),
-    ]);
+    const listSpy = vi.spyOn(enquiryService, 'listEnquiries').mockResolvedValueOnce({
+      enquiries: [
+        {
+          id: 'id-3',
+          name: 'Carol',
+          email: 'carol@example.com',
+          phone: '+1 555-0103',
+          reason: 'Project chat',
+          status: 'confirmed',
+          createdAt: '2026-11-29T10:03:00.000Z',
+        },
+        {
+          id: 'id-4',
+          name: 'Dave',
+          email: 'dave@example.com',
+          phone: '+1 555-0104',
+          reason: 'Hiring enquiry',
+          status: 'confirmed',
+          createdAt: '2026-11-29T10:04:00.000Z',
+        },
+      ],
+      total: 5,
+    });
 
     const pageRes = await fetch(`${baseUrl}/api/enquiries?page=2&limit=2`, {
       headers: { 'x-api-key': 'super-secret-admin-key' },
     });
     expect(pageRes.status).toBe(200);
     const pageBody = await pageRes.json();
-    expect(lrangeSpy).toHaveBeenCalledWith('enquiries:list', 2, 3);
+    expect(listSpy).toHaveBeenCalledWith(2, 2);
     expect(pageBody).toMatchObject({
       count: 2,
       page: 2,

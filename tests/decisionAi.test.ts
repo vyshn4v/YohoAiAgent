@@ -14,6 +14,7 @@ import { AIMessage, HumanMessage } from '@langchain/core/messages';
 import * as pgVectorService from '../src/services/pgVectorService.js';
 import * as otpService from '../src/services/otpService.js';
 import * as emailQueue from '../src/queues/emailQueue.js';
+import * as enquiryQueue from '../src/queues/enquiryQueue.js';
 import { redisClient } from '../src/services/redisClient.js';
 
 describe('Decision AI & 4-Tier Model Routing', () => {
@@ -288,7 +289,7 @@ describe('Decision AI & 4-Tier Model Routing', () => {
 
     it('requires phone and reason before dispatching an OTP or scheduling', async () => {
       const otpSpy = vi.spyOn(otpService, 'storeHashedOtp');
-      const leadSpy = vi.spyOn(emailQueue, 'enqueueLeadNotification');
+      const enquirySpy = vi.spyOn(enquiryQueue, 'enqueueEnquiry');
 
       vi.spyOn(ChatOpenAI.prototype, 'withStructuredOutput').mockReturnValueOnce({
         invoke: vi.fn().mockResolvedValue({
@@ -311,7 +312,7 @@ describe('Decision AI & 4-Tier Model Routing', () => {
       expect(reply).toContain('phone number');
       expect(reply).toContain('reason for connecting');
       expect(otpSpy).not.toHaveBeenCalled();
-      expect(leadSpy).not.toHaveBeenCalled();
+      expect(enquirySpy).not.toHaveBeenCalled();
     });
 
     it('extracts OTP deterministically from latest message even if AI omits it and ignores stale history OTPs', async () => {

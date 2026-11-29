@@ -7,12 +7,15 @@ import {
 } from '../src/tools/index.js';
 import * as otpService from '../src/services/otpService.js';
 import * as emailQueue from '../src/queues/emailQueue.js';
+import * as enquiryQueue from '../src/queues/enquiryQueue.js';
+import * as enquiryService from '../src/services/enquiryService.js';
+import { getPgPool, closePgPool } from '../src/services/pgVectorService.js';
+import { processEnquiryJob } from '../src/workers/enquiryWorker.js';
 import { redisClient } from '../src/services/redisClient.js';
 
 function createToolRedisMock() {
   const store = new Map<string, string>();
   const ttls = new Map<string, number>();
-  const lists = new Map<string, string[]>();
 
   const getSpy = vi.spyOn(redisClient, 'get').mockImplementation(async (k: any) => store.get(String(k)) ?? null);
   const setSpy = vi
@@ -37,19 +40,6 @@ function createToolRedisMock() {
       if (store.delete(String(k))) deleted++;
     }
     return deleted as any;
-  });
-  const lpushSpy = vi.spyOn(redisClient, 'lpush').mockImplementation(async (k: any, ...vals: any[]) => {
-    const key = String(k);
-    const list = lists.get(key) || [];
-    list.unshift(...vals.map(String));
-    lists.set(key, list);
-    return list.length as any;
-  });
-  const ltrimSpy = vi.spyOn(redisClient, 'ltrim').mockImplementation(async (k: any, start: number, stop: number) => {
-    const key = String(k);
-    const list = lists.get(key) || [];
-    lists.set(key, list.slice(start, stop + 1));
-    return 'OK' as any;
   });
   const evalSpy = vi.spyOn(redisClient, 'eval').mockImplementation(async (script: any, numKeys: any, ...rest: any[]) => {
     const s = String(script);
@@ -83,23 +73,6 @@ function createToolRedisMock() {
       return ['CLAIMED', claimJson] as any;
     }
 
-    if (s.includes("'lrem'") && s.includes("'lpush'")) {
-      const [listKey, metaKey, jsonKey] = keys;
-      const [enquiryId, maxIdx, metaVal, claimJson, ttlSec] = args;
-      const ttlNum = Number(ttlSec);
-      if (!Number.isInteger(ttlNum) || ttlNum <= 0) {
-        throw new Error(`ERR invalid expire time in index: ${ttlSec}`);
-      }
-      const currentList = (lists.get(listKey) || []).filter((id) => id !== enquiryId);
-      currentList.unshift(enquiryId);
-      lists.set(listKey, currentList.slice(0, Number(maxIdx) + 1));
-      store.set(metaKey, metaVal);
-      store.set(jsonKey, claimJson);
-      ttls.set(metaKey, ttlNum);
-      ttls.set(jsonKey, ttlNum);
-      return 1 as any;
-    }
-
     if (s.includes('currentGrant')) {
       const [verifiedKey, recentlyVerifiedKey, verifiedGenKey] = keys;
       const [expectedGrant] = args;
@@ -124,7 +97,7 @@ function createToolRedisMock() {
     return 1 as any;
   });
 
-  return { store, ttls, lists, getSpy, setSpy, delSpy, lpushSpy, ltrimSpy, evalSpy };
+  return { store, ttls, getSpy, setSpy, delSpy, evalSpy };
 }
 
 function seedVerifiedGrant(
@@ -330,11 +303,11 @@ describe('Agent Tools', () => {
       expect(verifiedSpy).not.toHaveBeenCalled();
     });
 
-    it('should schedule enquiry, promise 24-hour response, and consume verified email once', async () => {
+    it('should enqueue enquiry to BullMQ (not direct Redis), promise 24-hour response, and consume verified email once', async () => {
       const mock = createToolRedisMock();
       const grantId = seedVerifiedGrant(mock, 'john@example.com', 'grant-john');
       const consumeSpy = vi.spyOn(otpService, 'consumeVerifiedEmail').mockResolvedValue(true);
-      const queueSpy = vi.spyOn(emailQueue, 'enqueueLeadNotification').mockResolvedValue('job-lead-1' as any);
+      const enqueueSpy = vi.spyOn(enquiryQueue, 'enqueueEnquiry').mockResolvedValue('enquiry-1' as any);
 
       const res = await scheduleEnquiryTool.invoke({
         name: 'John Doe',
@@ -347,18 +320,21 @@ describe('Agent Tools', () => {
       expect(parsed.status).toBe('confirmed');
       expect(parsed.enquiryId).toBeDefined();
       expect(parsed.message).toContain('within 24 hours');
-      expect(mock.lists.get('enquiries:list')).toEqual([parsed.enquiryId]);
+      // Confirmed enquiries must go through enquiryQueue to Postgres, never stored in Redis
+      expect(Array.from(mock.store.keys()).some((k) => k.startsWith('enquiry:'))).toBe(false);
+      expect(mock.store.has('enquiries:list')).toBe(false);
       expect(consumeSpy).toHaveBeenCalledWith('john@example.com', grantId);
       const claimTtl = mock.ttls.get(`booking_claim:john@example.com:${grantId}`);
       expect(Number.isInteger(claimTtl)).toBe(true);
       expect(claimTtl).toBeGreaterThan(0);
       expect(claimTtl).toBeLessThanOrEqual(86400 * 30);
       await expect(redisClient.set('bad:ttl', '1', 'EX', 0)).rejects.toThrow('invalid expire time');
-      expect(queueSpy).toHaveBeenCalledWith(
+      expect(enqueueSpy).toHaveBeenCalledWith(
         expect.objectContaining({
           enquiryId: parsed.enquiryId,
           name: 'John Doe',
           email: 'john@example.com',
+          createdAt: expect.any(String),
         })
       );
     });
@@ -367,9 +343,9 @@ describe('Agent Tools', () => {
       vi.spyOn(console, 'error').mockImplementation(() => {});
       const mock = createToolRedisMock();
       seedVerifiedGrant(mock, 'resume@example.com', 'grant-resume');
-      const notifySpy = vi
-        .spyOn(emailQueue, 'enqueueLeadNotification')
-        .mockResolvedValue('job-lead-resume' as any);
+      const enqueueSpy = vi
+        .spyOn(enquiryQueue, 'enqueueEnquiry')
+        .mockResolvedValue('enquiry-resume' as any);
 
       // Redis actually applies DEL on Attempt 1, but caller receives a network error
       vi.spyOn(otpService, 'isEmailVerified')
@@ -412,26 +388,17 @@ describe('Agent Tools', () => {
       expect(retryRes.status).toBe('confirmed');
       expect(retryRes.enquiryId).toBe(firstRes.enquiryId);
 
-      const enquiryWriteCalls = mock.setSpy.mock.calls.filter(([k]) =>
-        String(k).startsWith('enquiry:')
-      );
-      const indexEvalCalls = mock.evalSpy.mock.calls.filter(([script]) =>
-        String(script).includes("'lrem'")
-      );
-      expect(enquiryWriteCalls).toHaveLength(1);
-      expect(indexEvalCalls).toHaveLength(1);
-      expect(mock.lists.get('enquiries:list')).toEqual([firstRes.enquiryId]);
-      expect(notifySpy).toHaveBeenCalledTimes(1);
+      expect(enqueueSpy).toHaveBeenCalledTimes(1);
       expect(consumeSpy).toHaveBeenCalledTimes(2);
     });
 
-    it('reuses persisted enquiryId and retries only notification after enqueueLeadNotification fails', async () => {
+    it('reuses claimed enquiryId and retries enqueueEnquiry after transient queue failure', async () => {
       vi.spyOn(console, 'error').mockImplementation(() => {});
       const mock = createToolRedisMock();
       seedVerifiedGrant(mock, 'otherfail@example.com', 'grant-notify-retry');
       const consumeSpy = vi.spyOn(otpService, 'consumeVerifiedEmail').mockResolvedValue(true);
-      const notifySpy = vi
-        .spyOn(emailQueue, 'enqueueLeadNotification')
+      const enqueueSpy = vi
+        .spyOn(enquiryQueue, 'enqueueEnquiry')
         .mockRejectedValueOnce(new Error('Queue offline'))
         .mockResolvedValueOnce('job-ok' as any);
 
@@ -451,51 +418,42 @@ describe('Agent Tools', () => {
       expect(okRes.status).toBe('confirmed');
       expect(okRes.enquiryId).toBe(failRes.enquiryId);
 
-      const enquiryWrites = mock.setSpy.mock.calls.filter(([k]) =>
-        String(k).startsWith('enquiry:')
-      );
-      const indexOps = mock.evalSpy.mock.calls.filter(([script]) =>
-        String(script).includes("'lrem'")
-      );
-      expect(enquiryWrites).toHaveLength(1);
-      expect(indexOps).toHaveLength(1);
-      expect(mock.lists.get('enquiries:list')).toEqual([failRes.enquiryId]);
-      expect(notifySpy).toHaveBeenCalledTimes(2);
-      expect(notifySpy).toHaveBeenLastCalledWith(
+      expect(enqueueSpy).toHaveBeenCalledTimes(2);
+      expect(enqueueSpy).toHaveBeenLastCalledWith(
         expect.objectContaining({ enquiryId: failRes.enquiryId })
       );
       expect(consumeSpy).toHaveBeenCalledTimes(1);
     });
 
-    it('does not confirm or reuse ID if persisted enquiry expired/deleted from Redis before retry', async () => {
+    it('retries with the same deterministic enquiryId if saving Redis claim checkpoint fails after enqueueEnquiry', async () => {
       vi.spyOn(console, 'error').mockImplementation(() => {});
       const mock = createToolRedisMock();
-      seedVerifiedGrant(mock, 'vanished@example.com', 'grant-vanished');
-      vi.spyOn(otpService, 'consumeVerifiedEmail')
-        .mockRejectedValueOnce(new Error('Consume error'))
-        .mockResolvedValueOnce(true);
-      const notifySpy = vi
-        .spyOn(emailQueue, 'enqueueLeadNotification')
-        .mockResolvedValue('job-fresh' as any);
+      const email = 'checkpoint-fail@example.com';
+      seedVerifiedGrant(mock, email, 'grant-ckpt');
+      const enqueueSpy = vi.spyOn(enquiryQueue, 'enqueueEnquiry').mockResolvedValue('job-ckpt' as any);
+
+      // Enqueue succeeds on Attempt 1, then Redis SET throws when saving persisted=true
+      const baseSet = mock.setSpy.getMockImplementation()!;
+      mock.setSpy.mockImplementationOnce(async () => {
+        throw new Error('Redis blip during checkpoint');
+      });
 
       const args = {
-        name: 'Vanished User',
-        email: 'vanished@example.com',
+        name: 'Checkpoint User',
+        email,
         phone: '+1 555-0400',
-        reason: 'Check missing enquiry',
+        reason: 'Check idempotent enqueue retry',
       };
 
       const first = JSON.parse(await scheduleEnquiryTool.invoke(args));
       expect(first.status).toBe('error');
-      expect(first.enquiryId).toBeTruthy();
 
-      // Remove persisted enquiry before retry -> must create fresh enquiry instead of reusing deleted ID
-      mock.store.delete(`enquiry:${first.enquiryId}`);
-
+      mock.setSpy.mockImplementation(baseSet);
       const second = JSON.parse(await scheduleEnquiryTool.invoke(args));
       expect(second.status).toBe('confirmed');
-      expect(second.enquiryId).not.toBe(first.enquiryId);
-      expect(notifySpy).toHaveBeenCalledTimes(2);
+      expect(enqueueSpy).toHaveBeenCalledTimes(2);
+      expect(enqueueSpy.mock.calls[0][0].enquiryId).toBe(second.enquiryId);
+      expect(enqueueSpy.mock.calls[1][0].enquiryId).toBe(second.enquiryId);
     });
 
     it('blocks competing bookings from claiming the same active verification grant', async () => {
@@ -503,20 +461,20 @@ describe('Agent Tools', () => {
       seedVerifiedGrant(mock, 'shared@example.com', 'grant-shared');
       vi.spyOn(otpService, 'consumeVerifiedEmail').mockResolvedValue(true);
 
-      let notifyFirstInNotify!: () => void;
-      const firstReachedNotify = new Promise<void>((resolve) => {
-        notifyFirstInNotify = resolve;
+      let notifyFirstInEnqueue!: () => void;
+      const firstReachedEnqueue = new Promise<void>((resolve) => {
+        notifyFirstInEnqueue = resolve;
       });
-      let releaseFirstNotify!: () => void;
-      const letFirstNotifyFinish = new Promise<void>((resolve) => {
-        releaseFirstNotify = resolve;
+      let releaseFirstEnqueue!: () => void;
+      const letFirstEnqueueFinish = new Promise<void>((resolve) => {
+        releaseFirstEnqueue = resolve;
       });
 
-      const notifySpy = vi
-        .spyOn(emailQueue, 'enqueueLeadNotification')
+      const enqueueSpy = vi
+        .spyOn(enquiryQueue, 'enqueueEnquiry')
         .mockImplementationOnce(async () => {
-          notifyFirstInNotify();
-          await letFirstNotifyFinish;
+          notifyFirstInEnqueue();
+          await letFirstEnqueueFinish;
           return 'job-a' as any;
         })
         .mockResolvedValue('job-b' as any);
@@ -529,7 +487,7 @@ describe('Agent Tools', () => {
         reason: 'Project Alpha',
       });
 
-      await firstReachedNotify;
+      await firstReachedEnqueue;
 
       // Competing Booking B racing on the same email (different details) while grant is held
       const bookingB = scheduleEnquiryTool.invoke({
@@ -539,12 +497,11 @@ describe('Agent Tools', () => {
         reason: 'Project Beta',
       });
 
-      releaseFirstNotify();
+      releaseFirstEnqueue();
       const [resA, resB] = [JSON.parse(await bookingA), JSON.parse(await bookingB)];
       expect(resA.status).toBe('confirmed');
       expect(resB.status).toBe('error');
-      expect(notifySpy).toHaveBeenCalledTimes(1);
-      expect(mock.lists.get('enquiries:list')).toEqual([resA.enquiryId]);
+      expect(enqueueSpy).toHaveBeenCalledTimes(1);
     });
 
     it('allows a fresh grant with different details without clobbering an incomplete claim from an earlier grant', async () => {
@@ -552,11 +509,11 @@ describe('Agent Tools', () => {
       const mock = createToolRedisMock();
       const email = 'multi-grant@example.com';
 
-      // Grant 1 persists enquiry 1, then fails notification
+      // Grant 1 fails enqueueEnquiry transiently
       seedVerifiedGrant(mock, email, 'grant-1');
-      const notifySpy = vi
-        .spyOn(emailQueue, 'enqueueLeadNotification')
-        .mockRejectedValueOnce(new Error('Transient SMTP error'))
+      const enqueueSpy = vi
+        .spyOn(enquiryQueue, 'enqueueEnquiry')
+        .mockRejectedValueOnce(new Error('Transient Redis queue error'))
         .mockResolvedValue('job-ok' as any);
 
       const booking1Args = {
@@ -588,42 +545,12 @@ describe('Agent Tools', () => {
       expect(retryBooking1.enquiryId).toBe(firstAttempt.enquiryId);
       expect(mock.store.get(`verified_email:${email}`)).toBe('true');
       expect(mock.store.get(`verified_gen:${email}`)).toBe('grant-3');
-      expect(notifySpy).toHaveBeenCalledTimes(3);
+      expect(enqueueSpy).toHaveBeenCalledTimes(3);
     });
 
-    it('deduplicates enquiries:list when an earlier index call fails and rejects expired/mismatched Lua claims', async () => {
-      vi.spyOn(console, 'error').mockImplementation(() => {});
-      const mock = createToolRedisMock();
-      const email = 'index-retry@example.com';
-      seedVerifiedGrant(mock, email, 'grant-idx');
-      vi.spyOn(emailQueue, 'enqueueLeadNotification').mockResolvedValue('job-idx' as any);
-
-      // Simulate INDEX_ENQUIRY_LUA failing before insertion on Attempt 1
-      const baseEval = mock.evalSpy.getMockImplementation()!;
-      let failNextIndex = true;
-      mock.evalSpy.mockImplementation(async (...args: any[]) => {
-        if (failNextIndex && String(args[0]).includes("'lrem'")) {
-          failNextIndex = false;
-          throw new Error('Redis index blip');
-        }
-        return baseEval(...(args as [any, any, ...any[]]));
-      });
-
-      const args = {
-        name: 'Index User',
-        email,
-        phone: '+1 555-0900',
-        reason: 'Index check',
-      };
-      const attempt1 = JSON.parse(await scheduleEnquiryTool.invoke(args));
-      expect(attempt1.status).toBe('error');
-      expect(mock.lists.get('enquiries:list')).toBeUndefined();
-
-      const attempt2 = JSON.parse(await scheduleEnquiryTool.invoke(args));
-      expect(attempt2.status).toBe('confirmed');
-      expect(mock.lists.get('enquiries:list')).toEqual([attempt2.enquiryId]);
-
-      // Direct CLAIM_BOOKING_LUA guard refuses expired/missing verification or mismatched grant
+    it('rejects expired or unverified CLAIM_BOOKING_LUA attempts', async () => {
+      createToolRedisMock();
+      const email = 'claim-guard@example.com';
       const expiredClaimRes = (await redisClient.eval(
         "local claimMeta = redis.call('get', KEYS[3]) if claimMeta then return {'EXISTING'} end if redis.call('get', KEYS[1]) ~= 'true' then return {'UNVERIFIED', ''} end return {'CLAIMED'}",
         5,
@@ -638,6 +565,107 @@ describe('Agent Tools', () => {
         '60'
       )) as [string, string];
       expect(expiredClaimRes[0]).toBe('UNVERIFIED');
+    });
+  });
+
+  describe('enquiryQueue, enquiryService (Postgres), and enquiryWorker', () => {
+    it('enqueues enquiries with BullMQ-safe deterministic jobId for deduplication', async () => {
+      const addSpy = vi
+        .spyOn(enquiryQueue.enquiryQueue, 'add')
+        .mockResolvedValueOnce({ id: 'enquiry-e-1' } as any);
+
+      const jobId = await enquiryQueue.enqueueEnquiry({
+        enquiryId: 'e-1',
+        name: 'Alice',
+        email: 'alice@example.com',
+        phone: '+1 555-0100',
+        reason: 'Consulting',
+        createdAt: '2026-11-29T10:00:00.000Z',
+      });
+
+      expect(jobId).toBe('enquiry-e-1');
+      expect(addSpy).toHaveBeenCalledWith(
+        'persist_enquiry',
+        expect.objectContaining({ enquiryId: 'e-1', email: 'alice@example.com' }),
+        { jobId: 'enquiry-e-1' }
+      );
+    });
+
+    it('initializes table, persists idempotently, and paginates from PostgreSQL', async () => {
+      const pool = getPgPool();
+      const createdDate = new Date('2026-11-29T12:00:00.000Z');
+      const querySpy = vi
+        .spyOn(pool, 'query')
+        .mockResolvedValueOnce({ rows: [] } as any)
+        .mockResolvedValueOnce({ rows: [] } as any)
+        .mockResolvedValueOnce({ rows: [] } as any)
+        .mockResolvedValueOnce({ rows: [] } as any)
+        .mockResolvedValueOnce({ rows: [{ total: 3 }] } as any)
+        .mockResolvedValueOnce({
+          rows: [
+            {
+              id: 'uuid-1',
+              name: 'Bob',
+              email: 'bob@example.com',
+              phone: '+1 555-0200',
+              reason: 'Architecture',
+              status: 'confirmed',
+              createdAt: createdDate,
+            },
+          ],
+        } as any);
+
+      expect(await enquiryService.initEnquiryTable()).toBe(true);
+      await enquiryService.saveEnquiry({
+        id: 'uuid-1',
+        name: 'Bob',
+        email: 'bob@example.com',
+        phone: '+1 555-0200',
+        reason: 'Architecture',
+        status: 'confirmed',
+        createdAt: '2026-11-29T12:00:00.000Z',
+      });
+      const listed = await enquiryService.listEnquiries(2, 10);
+
+      expect(querySpy).toHaveBeenCalledWith(expect.stringContaining('CREATE TABLE IF NOT EXISTS enquiries'));
+      expect(querySpy).toHaveBeenCalledWith(
+        expect.stringContaining('ON CONFLICT (id) DO NOTHING'),
+        expect.arrayContaining(['uuid-1', 'bob@example.com', 'confirmed'])
+      );
+      expect(listed.total).toBe(3);
+      expect(listed.enquiries[0].createdAt).toBe('2026-11-29T12:00:00.000Z');
+      await closePgPool();
+    });
+
+    it('enquiryWorker persists to PostgreSQL and then enqueues host notification email', async () => {
+      const saveSpy = vi.spyOn(enquiryService, 'saveEnquiry').mockResolvedValueOnce();
+      const notifySpy = vi.spyOn(emailQueue, 'enqueueLeadNotification').mockResolvedValueOnce('lead-job-1' as any);
+
+      await processEnquiryJob({
+        enquiryId: 'enq-worker-1',
+        name: 'Charlie',
+        email: 'charlie@example.com',
+        phone: '+1 555-0300',
+        reason: 'Team Workshop',
+        createdAt: '2026-11-29T13:00:00.000Z',
+      });
+
+      expect(saveSpy).toHaveBeenCalledWith({
+        id: 'enq-worker-1',
+        name: 'Charlie',
+        email: 'charlie@example.com',
+        phone: '+1 555-0300',
+        reason: 'Team Workshop',
+        status: 'confirmed',
+        createdAt: '2026-11-29T13:00:00.000Z',
+      });
+      expect(notifySpy).toHaveBeenCalledWith({
+        enquiryId: 'enq-worker-1',
+        name: 'Charlie',
+        email: 'charlie@example.com',
+        phone: '+1 555-0300',
+        reason: 'Team Workshop',
+      });
     });
   });
 

@@ -5,6 +5,7 @@ import { agentGraph } from '../src/agent/graph.js';
 import { getGoogleGenAiClient } from '../src/agent/nodes.js';
 import * as otpService from '../src/services/otpService.js';
 import * as emailQueue from '../src/queues/emailQueue.js';
+import * as enquiryQueue from '../src/queues/enquiryQueue.js';
 import { redisClient } from '../src/services/redisClient.js';
 import { clearPendingBookingClaims } from '../src/tools/index.js';
 
@@ -16,7 +17,6 @@ describe('End-to-End AI Multi-Turn Scheduling', () => {
 
   it('should enforce name requirement, extract phone and reason, verify OTP and book', async () => {
     const store = new Map<string, string>();
-    const lists = new Map<string, string[]>();
 
     vi.spyOn(redisClient, 'get').mockImplementation(async (k: any) => store.get(String(k)) ?? null);
     vi.spyOn(redisClient, 'set').mockImplementation(async (k: any, v: any) => {
@@ -42,16 +42,6 @@ describe('End-to-End AI Multi-Turn Scheduling', () => {
         store.set(jsonKey, claimJson);
         store.set(retryKey, expectedGrant);
         return ['CLAIMED', claimJson] as any;
-      }
-      if (s.includes("'lrem'")) {
-        const [listKey, metaKey, jsonKey] = keys;
-        const [enquiryId, maxIdx, metaVal, claimJson] = args;
-        const list = (lists.get(listKey) || []).filter((id) => id !== enquiryId);
-        list.unshift(enquiryId);
-        lists.set(listKey, list.slice(0, Number(maxIdx) + 1));
-        store.set(metaKey, metaVal);
-        store.set(jsonKey, claimJson);
-        return 1 as any;
       }
       return 1 as any;
     });
@@ -125,12 +115,12 @@ describe('End-to-End AI Multi-Turn Scheduling', () => {
     });
 
     const enqueueOtpSpy = vi.spyOn(emailQueue, 'enqueueOtpEmail').mockResolvedValue('job-1' as any);
-    let verifiedAtNotificationTime = false;
-    const leadNotifySpy = vi
-      .spyOn(emailQueue, 'enqueueLeadNotification')
+    let verifiedAtEnquiryQueueTime = false;
+    const enqueueEnquirySpy = vi
+      .spyOn(enquiryQueue, 'enqueueEnquiry')
       .mockImplementation(async () => {
-        verifiedAtNotificationTime = emailVerified;
-        return 'job-2' as any;
+        verifiedAtEnquiryQueueTime = emailVerified;
+        return 'enquiry-job-1' as any;
       });
 
     // Turn 1: Providing email only without name
@@ -139,7 +129,7 @@ describe('End-to-End AI Multi-Turn Scheduling', () => {
     });
     const reply1 = String(res1.messages[res1.messages.length - 1].content);
     expect(reply1.toLowerCase()).toContain('name');
-    expect(leadNotifySpy).not.toHaveBeenCalled();
+    expect(enqueueEnquirySpy).not.toHaveBeenCalled();
 
     // Turn 2: Providing name, phone, and reason
     const res2 = await agentGraph.invoke({
@@ -152,7 +142,7 @@ describe('End-to-End AI Multi-Turn Scheduling', () => {
     const reply2 = String(res2.messages[res2.messages.length - 1].content);
     expect(reply2.toLowerCase()).toContain('verification code');
     expect(enqueueOtpSpy).toHaveBeenCalledTimes(1);
-    expect(leadNotifySpy).not.toHaveBeenCalled();
+    expect(enqueueEnquirySpy).not.toHaveBeenCalled();
 
     // Turn 2b: Unverified follow-up after dispatch while hasDispatchedOtp returns true
     const res2b = await agentGraph.invoke({
@@ -164,7 +154,7 @@ describe('End-to-End AI Multi-Turn Scheduling', () => {
     });
     expect(res2b.uiAction?.type).toBe('otp_input');
     expect(enqueueOtpSpy).toHaveBeenCalledTimes(1);
-    expect(leadNotifySpy).not.toHaveBeenCalled();
+    expect(enqueueEnquirySpy).not.toHaveBeenCalled();
 
     // Turn 3: User enters 6-digit code
     const res3 = await agentGraph.invoke({
@@ -176,8 +166,8 @@ describe('End-to-End AI Multi-Turn Scheduling', () => {
     });
     const reply3 = String(res3.messages[res3.messages.length - 1].content);
 
-    expect(leadNotifySpy).toHaveBeenCalledTimes(1);
-    expect(verifiedAtNotificationTime).toBe(true);
+    expect(enqueueEnquirySpy).toHaveBeenCalledTimes(1);
+    expect(verifiedAtEnquiryQueueTime).toBe(true);
     expect(reply3).toContain('24 hours');
   });
 });

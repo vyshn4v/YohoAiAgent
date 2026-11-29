@@ -5,6 +5,7 @@ import { config } from '../../config/index.js';
 import { swaggerDocument } from '../../docs/swagger.js';
 import { ingestResumePdf } from '../../scripts/ingestResumePdf.js';
 import { redisClient } from '../../services/redisClient.js';
+import { listEnquiries } from '../../services/enquiryService.js';
 
 function timingSafeMatch(provided: string, expected: string): boolean {
   const providedHash = crypto.createHash('sha256').update(provided).digest();
@@ -144,29 +145,11 @@ export function createSystemRouter(): Router {
 
     const page = pageResult.value;
     const limit = limitResult.value;
-    const start = (page - 1) * limit;
-    const stop = start + limit - 1;
 
     try {
-      const [total, ids] = await Promise.all([
-        redisClient.llen('enquiries:list'),
-        redisClient.lrange('enquiries:list', start, stop),
-      ]);
-      const enquiries: Record<string, any>[] = [];
-      if (ids.length > 0) {
-        const values = await redisClient.mget(ids.map((id) => `enquiry:${id}`));
-        for (const data of values) {
-          if (!data) continue;
-          try {
-            enquiries.push(JSON.parse(data));
-          } catch {
-            // Skip malformed enquiry JSON so one corrupted entry does not break admin listing
-          }
-        }
-      }
+      const { enquiries, total } = await listEnquiries(page, limit);
       const totalPages = Math.max(1, Math.ceil(total / limit));
-      const hasMore = start + ids.length < total;
-      const nextPage = hasMore ? page + 1 : null;
+      const hasMore = (page - 1) * limit + enquiries.length < total;
       res.json({
         count: enquiries.length,
         page,
@@ -174,7 +157,7 @@ export function createSystemRouter(): Router {
         total,
         totalPages,
         hasMore,
-        nextPage,
+        nextPage: hasMore ? page + 1 : null,
         enquiries,
       });
     } catch (error: any) {
