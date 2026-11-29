@@ -19,8 +19,10 @@ import { redisClient } from '../src/services/redisClient.js';
 describe('OTP Service', () => {
   const testEmail = 'client@example.com';
   const redisStore = new Map<string, string>();
+  let evalSpy: ReturnType<typeof vi.spyOn>;
 
   beforeEach(() => {
+    vi.restoreAllMocks();
     redisStore.clear();
 
     vi.spyOn(redisClient, 'set').mockImplementation(async (key: any, val: any) => {
@@ -47,7 +49,7 @@ describe('OTP Service', () => {
       return next as any;
     });
 
-    vi.spyOn(redisClient, 'eval').mockImplementation(async (script: any, numKeys: any, ...rest: any[]) => {
+    evalSpy = vi.spyOn(redisClient, 'eval').mockImplementation(async (script: any, numKeys: any, ...rest: any[]) => {
       const s = String(script);
       const keyCount = Number(numKeys);
       const keys = rest.slice(0, keyCount).map(String);
@@ -256,20 +258,20 @@ describe('OTP Service', () => {
     const otp = '246810';
     await storeHashedOtp(testEmail, otp);
 
-    const origEval = redisClient.eval.bind(redisClient);
+    const baseEval = evalSpy.getMockImplementation()!;
     let releaseValidConsume!: () => void;
     const validConsumeGate = new Promise<void>((resolve) => {
       releaseValidConsume = resolve;
     });
     let pauseNextConsume = true;
 
-    vi.spyOn(redisClient, 'eval').mockImplementation(async (...args: any[]) => {
+    evalSpy.mockImplementation(async (...args: any[]) => {
       const script = String(args[0]);
       if (pauseNextConsume && script.includes("'true'")) {
         pauseNextConsume = false;
         await validConsumeGate;
       }
-      return origEval(...(args as [any]));
+      return baseEval(...(args as [any]));
     });
 
     const inFlightValid = verifyEnteredOtp(testEmail, otp);
@@ -347,19 +349,19 @@ describe('OTP Service', () => {
 
   it('does not delete a newer verified marker if verification generation changed mid-flight', async () => {
     await markEmailVerified(testEmail);
-    const origEval = redisClient.eval.bind(redisClient);
+    const baseEval = evalSpy.getMockImplementation()!;
     let releaseClear!: () => void;
     const pauseClear = new Promise<void>((resolve) => {
       releaseClear = resolve;
     });
     let paused = true;
 
-    vi.spyOn(redisClient, 'eval').mockImplementation(async (...args: any[]) => {
+    evalSpy.mockImplementation(async (...args: any[]) => {
       if (paused && String(args[0]).includes('currentGen')) {
         paused = false;
         await pauseClear;
       }
-      return origEval(...(args as [any]));
+      return baseEval(...(args as [any]));
     });
 
     const staleMissingReq = verifyEnteredOtp(testEmail, '999999');
@@ -377,12 +379,10 @@ describe('OTP Service', () => {
     recordPendingOtpDispatch(testEmail, hashA);
 
     // Transient Redis write failure preserves pending marker so code A is still reusable
-    const origEval = redisClient.eval.bind(redisClient);
-    vi.spyOn(redisClient, 'eval').mockRejectedValueOnce(new Error('Redis timeout'));
+    evalSpy.mockRejectedValueOnce(new Error('Redis timeout'));
     expect(await hasDispatchedOtp(testEmail)).toBe(true);
 
     // Restored Redis lets code A reconcile cleanly
-    vi.spyOn(redisClient, 'eval').mockImplementation(origEval);
     expect(await hasDispatchedOtp(testEmail)).toBe(true);
 
     // If a concurrent resend replaces otpKey before reconciliation writes, false triggers re-read

@@ -565,14 +565,14 @@ describe('Agent Tools', () => {
       vi.spyOn(emailQueue, 'enqueueLeadNotification').mockResolvedValue('job-idx' as any);
 
       // Simulate INDEX_ENQUIRY_LUA failing before insertion on Attempt 1
-      const origEval = redisClient.eval.bind(redisClient);
+      const baseEval = mock.evalSpy.getMockImplementation()!;
       let failNextIndex = true;
-      vi.spyOn(redisClient, 'eval').mockImplementation(async (...args: any[]) => {
+      mock.evalSpy.mockImplementation(async (...args: any[]) => {
         if (failNextIndex && String(args[0]).includes("'lrem'")) {
           failNextIndex = false;
           throw new Error('Redis index blip');
         }
-        return origEval(...(args as [any]));
+        return baseEval(...(args as [any, any, ...any[]]));
       });
 
       const args = {

@@ -1,13 +1,13 @@
 import { Worker, Job } from 'bullmq';
-import nodemailer from 'nodemailer';
+import nodemailer, { type Transporter } from 'nodemailer';
 import { config } from '../config/index.js';
 import { createRedisConnection } from '../services/redisClient.js';
 import { EmailJobData } from '../queues/emailQueue.js';
 import { buildLeadNotificationEmail, buildOtpEmail } from './emailTemplates.js';
 
-let transporterPromise: Promise<nodemailer.Transporter> | null = null;
+let transporterPromise: Promise<Transporter> | null = null;
 
-async function createTransporter(): Promise<nodemailer.Transporter> {
+async function createTransporter(): Promise<Transporter> {
   if (config.smtp.host && config.smtp.user) {
     const smtpTransporter = nodemailer.createTransport({
       host: config.smtp.host,
@@ -41,7 +41,7 @@ async function createTransporter(): Promise<nodemailer.Transporter> {
   }
 }
 
-async function getTransporter(): Promise<nodemailer.Transporter> {
+async function getTransporter(): Promise<Transporter> {
   if (!transporterPromise) {
     transporterPromise = createTransporter().catch((err) => {
       transporterPromise = null;
