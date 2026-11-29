@@ -1,5 +1,9 @@
+import crypto from 'crypto';
 import { Queue } from 'bullmq';
-import { createRedisConnection } from '../services/redisClient.js';
+import { createRedisConnection, redisClient } from '../services/redisClient.js';
+
+const LEAD_RECEIPT_TTL_SECONDS = 86400 * 30; // Match 30-day enquiry TTL without storing PII in receipt
+const LEAD_JOB_RETENTION_SECONDS = 3600; // Retain BullMQ job briefly while durable receipt covers 30d window
 
 export interface OtpEmailPayload {
   type: 'otp_email';
@@ -51,14 +55,19 @@ export async function enqueueOtpEmail(email: string, otp: string, name?: string)
       otp,
     },
     {
-      jobId: `otp:${email}:${Date.now()}`,
+      jobId: `otp-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`,
     }
   );
   return job.id;
 }
 
+function leadNotificationReceiptKey(enquiryId: string): string {
+  return `lead_notified-${enquiryId}`;
+}
+
 /**
  * Enqueues a notification email to the host when a lead is scheduled.
+ * Uses a BullMQ-valid jobId and a durable 30-day receipt written only after enqueue succeeds.
  */
 export async function enqueueLeadNotification(lead: {
   enquiryId?: string;
@@ -68,6 +77,19 @@ export async function enqueueLeadNotification(lead: {
   reason: string;
 }) {
   const { enquiryId, ...payload } = lead;
+  const stableJobId = enquiryId ? `lead-${enquiryId}` : `lead:${lead.email}:${Date.now()}`;
+
+  if (enquiryId && redisClient.status !== 'end') {
+    try {
+      const existingReceipt = await redisClient.get(leadNotificationReceiptKey(enquiryId));
+      if (existingReceipt) {
+        return existingReceipt;
+      }
+    } catch {
+      // Proceed to BullMQ enqueue if receipt check fails transiently
+    }
+  }
+
   const job = await emailQueue.add(
     'lead_notification',
     {
@@ -75,8 +97,24 @@ export async function enqueueLeadNotification(lead: {
       ...payload,
     },
     {
-      jobId: enquiryId ? `lead:${enquiryId}` : `lead:${lead.email}:${Date.now()}`,
+      jobId: stableJobId,
+      ...(enquiryId ? { removeOnComplete: { age: LEAD_JOB_RETENTION_SECONDS } } : {}),
     }
   );
-  return job.id;
+
+  const acceptedId = job?.id ? String(job.id) : stableJobId;
+  if (enquiryId && redisClient.status !== 'end') {
+    try {
+      await redisClient.set(
+        leadNotificationReceiptKey(enquiryId),
+        acceptedId,
+        'EX',
+        LEAD_RECEIPT_TTL_SECONDS
+      );
+    } catch {
+      // BullMQ removeOnComplete retention still guards near-term retries if receipt write fails
+    }
+  }
+
+  return acceptedId;
 }

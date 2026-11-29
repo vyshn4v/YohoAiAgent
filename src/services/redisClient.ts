@@ -1,6 +1,13 @@
 import { Redis, type RedisOptions } from 'ioredis';
 import { config } from '../config/index.js';
 
+function testAwareRetryStrategy(times: number): number | null {
+  if (process.env.NODE_ENV === 'test') {
+    return null; // Do not reconnect in test mode
+  }
+  return Math.min(times * 1000, 5000);
+}
+
 const redisOptions: RedisOptions = {
   host: config.redis.host,
   port: config.redis.port,
@@ -8,13 +15,7 @@ const redisOptions: RedisOptions = {
   maxRetriesPerRequest: null, // Required by BullMQ
   enableReadyCheck: false,
   lazyConnect: true,
-  retryStrategy(times) {
-    if (process.env.NODE_ENV === 'test') {
-      return null; // Do not reconnect in test mode
-    }
-    const delay = Math.min(times * 1000, 5000);
-    return delay;
-  },
+  retryStrategy: testAwareRetryStrategy,
 };
 
 export function createRedisConnection(): Redis {
@@ -23,6 +24,7 @@ export function createRedisConnection(): Redis {
       maxRetriesPerRequest: null,
       enableReadyCheck: false,
       lazyConnect: true,
+      retryStrategy: testAwareRetryStrategy,
     });
   }
   return new Redis(redisOptions);

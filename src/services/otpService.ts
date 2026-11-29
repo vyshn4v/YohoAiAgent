@@ -10,7 +10,7 @@ const OTP_SECRET =
     : 'agent_otp_secure_salt_key_2026');
 const OTP_TTL_SECONDS = 300; // 5 minutes
 const VERIFIED_TTL_SECONDS = 3600; // 1 hour
-const VERIFIED_GEN_TTL_SECONDS = VERIFIED_TTL_SECONDS * 2;
+const VERIFIED_GEN_TTL_SECONDS = 86400 * 30; // Match 30-day booking claim lifetime
 const RECENT_CONSUMED_TTL_SECONDS = 10; // Grace window so concurrent replay does not wipe verified status
 const MAX_ATTEMPTS = 5;
 const MAX_PENDING_DISPATCH_MARKERS = 500;
@@ -55,7 +55,7 @@ const VERIFY_OTP_STATE_LUA = `
   return { 'ACTIVE', storedHash, tostring(attempts) }
 `;
 
-// Atomically consume an active OTP only if its hash still matches the checked challenge
+// Atomically consume an active OTP only if its hash still matches and record a unique grant ID
 export const CONSUME_OTP_LUA = `
   if redis.call('get', KEYS[1]) ~= ARGV[1] then
     return 0
@@ -63,8 +63,22 @@ export const CONSUME_OTP_LUA = `
   redis.call('del', KEYS[1], KEYS[2], KEYS[4])
   redis.call('set', KEYS[3], 'true', 'EX', tonumber(ARGV[2]))
   redis.call('set', KEYS[5], ARGV[1], 'EX', tonumber(ARGV[3]))
-  redis.call('incr', KEYS[6])
-  redis.call('expire', KEYS[6], tonumber(ARGV[4]))
+  if ARGV[5] and ARGV[5] ~= '' then
+    redis.call('set', KEYS[6], ARGV[5], 'EX', tonumber(ARGV[4]))
+  else
+    redis.call('incr', KEYS[6])
+    redis.call('expire', KEYS[6], tonumber(ARGV[4]))
+  end
+  return 1
+`;
+
+// Atomically consume verified keys only if Redis still holds this booking's verification grant ID
+const CONSUME_VERIFIED_IF_GRANT_LUA = `
+  local currentGrant = redis.call('get', KEYS[3]) or ''
+  if currentGrant == '' or currentGrant ~= ARGV[1] then
+    return 0
+  end
+  redis.call('del', KEYS[1], KEYS[2])
   return 1
 `;
 
@@ -97,7 +111,7 @@ const ROLLBACK_OTP_LUA = `
   return 0
 `;
 
-function otpRedisKeys(email: string) {
+export function otpRedisKeys(email: string) {
   const normalizedEmail = email.toLowerCase().trim();
   return {
     normalizedEmail,
@@ -299,6 +313,7 @@ export async function verifyEnteredOtp(
     };
   }
 
+  const grantId = crypto.randomUUID();
   const consumed = await redisClient.eval(
     CONSUME_OTP_LUA,
     6,
@@ -311,7 +326,8 @@ export async function verifyEnteredOtp(
     storedHash,
     String(VERIFIED_TTL_SECONDS),
     String(RECENT_CONSUMED_TTL_SECONDS),
-    String(VERIFIED_GEN_TTL_SECONDS)
+    String(VERIFIED_GEN_TTL_SECONDS),
+    grantId
   );
 
   if (Number(consumed) !== 1) {
@@ -364,8 +380,25 @@ export async function hasDispatchedOtp(email: string): Promise<boolean> {
       return true;
     }
     if (pendingDispatchMarkers.get(normalizedEmail) === otpHash) {
-      await markOtpDispatched(email, otpHash).catch(() => {});
-      return true;
+      try {
+        const marked = await markOtpDispatched(email, otpHash);
+        if (marked) {
+          return true;
+        }
+        if (pendingDispatchMarkers.get(normalizedEmail) === otpHash) {
+          pendingDispatchMarkers.delete(normalizedEmail);
+        }
+        const [latestOtpHash, latestDispatchedHash] = await Promise.all([
+          redisClient.get(otpKey),
+          redisClient.get(dispatchedKey),
+        ]);
+        return Boolean(
+          latestOtpHash && latestDispatchedHash && latestOtpHash === latestDispatchedHash
+        );
+      } catch {
+        // Keep in-process pending marker intact on Redis write error so code A can still be reused
+        return true;
+      }
     }
     return false;
   } catch {
@@ -383,15 +416,34 @@ export async function isEmailVerified(email: string): Promise<boolean> {
 }
 
 /**
- * Clears both verified and recently-consumed keys in a single Redis operation so verification stays single-use.
+ * Clears verified status in Redis. When expectedGrantId is provided, consumes only if it
+ * still matches the live verification grant ID (otherwise leaves newer/missing grants untouched).
  */
-export async function consumeVerifiedEmail(email: string): Promise<void> {
-  const { verifiedKey, recentlyVerifiedKey } = otpRedisKeys(email);
+export async function consumeVerifiedEmail(
+  email: string,
+  expectedGrantId?: string
+): Promise<boolean> {
+  const { verifiedKey, recentlyVerifiedKey, verifiedGenKey } = otpRedisKeys(email);
+  if (expectedGrantId !== undefined) {
+    if (!expectedGrantId) {
+      return false;
+    }
+    const consumed = await redisClient.eval(
+      CONSUME_VERIFIED_IF_GRANT_LUA,
+      3,
+      verifiedKey,
+      recentlyVerifiedKey,
+      verifiedGenKey,
+      expectedGrantId
+    );
+    return Number(consumed) === 1;
+  }
   await redisClient.del(verifiedKey, recentlyVerifiedKey);
+  return true;
 }
 
 /**
- * Reads the current verification generation counter for fencing booking claims.
+ * Reads the current verification generation/grant ID for fencing booking claims.
  */
 export async function getVerificationGeneration(email: string): Promise<string> {
   const { verifiedGenKey } = otpRedisKeys(email);
@@ -401,8 +453,10 @@ export async function getVerificationGeneration(email: string): Promise<string> 
 /**
  * Helper to manually mark email as verified (e.g. for testing / mocking).
  */
-export async function markEmailVerified(email: string): Promise<void> {
+export async function markEmailVerified(email: string): Promise<string> {
   const { verifiedKey, verifiedGenKey } = otpRedisKeys(email);
+  const grantId = crypto.randomUUID();
   await redisClient.set(verifiedKey, 'true', 'EX', VERIFIED_TTL_SECONDS);
-  await redisClient.incr(verifiedGenKey);
+  await redisClient.set(verifiedGenKey, grantId, 'EX', VERIFIED_GEN_TTL_SECONDS);
+  return grantId;
 }

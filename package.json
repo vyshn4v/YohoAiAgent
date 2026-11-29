@@ -11,7 +11,8 @@
     "worker": "tsx src/workers/emailWorker.ts",
     "test:chat": "tsx src/scripts/cliChat.ts",
     "ingest:pdf": "tsx src/scripts/ingestResumePdf.ts",
-    "test": "vitest run --no-file-parallelism"
+    "test": "vitest run --no-file-parallelism",
+    "test:integration": "vitest run tests/otpService.test.ts"
   },
   "keywords": [
     "langgraph",

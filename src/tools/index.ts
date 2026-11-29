@@ -6,8 +6,10 @@ import {
   consumeVerifiedEmail,
   generateOtp,
   getVerificationGeneration,
+  hasDispatchedOtp,
   isEmailVerified,
   markOtpDispatched,
+  otpRedisKeys,
   recordPendingOtpDispatch,
   rollbackOtpChallenge,
   storeHashedOtp,
@@ -19,8 +21,12 @@ import { createNodeLogger } from '../utils/nodeLogger.js';
 
 const ENQUIRY_TTL_SECONDS = 86400 * 30; // 30 days
 const MAX_FALLBACK_CLAIMS = 500;
+const OTP_SEND_WINDOW_MS = 10 * 60 * 1000;
+const OTP_SEND_MAX_PER_EMAIL = 5;
 const emailBookingMutexes = new Map<string, Promise<void>>();
 const fallbackBookingClaims = new Map<string, BookingClaimRecord>();
+const fallbackRetryGrants = new Map<string, string>();
+const otpSendTimestamps = new Map<string, number[]>();
 
 interface BookingClaimRecord {
   enquiryId: string;
@@ -32,26 +38,53 @@ interface BookingClaimRecord {
   expiresAt: number;
 }
 
-// Atomically claim the active email verification grant for one booking before persisting
+// Atomically verify live verification + grant ID and claim the grant for one booking
 const CLAIM_BOOKING_LUA = `
-  local meta = redis.call('get', KEYS[1])
-  if meta then
-    local completed, gen = string.match(meta, '^(%d)|([^|]*)|')
-    if completed == '0' or gen == ARGV[4] then
-      return { 'EXISTING', redis.call('get', KEYS[2]) or '' }
-    end
+  local claimMeta = redis.call('get', KEYS[3])
+  if claimMeta then
+    return { 'EXISTING', redis.call('get', KEYS[4]) or '' }
   end
-  redis.call('set', KEYS[1], ARGV[1], 'EX', tonumber(ARGV[3]))
-  redis.call('set', KEYS[2], ARGV[2], 'EX', tonumber(ARGV[3]))
-  return { 'CLAIMED', ARGV[2] }
+  if redis.call('get', KEYS[1]) ~= 'true' then
+    return { 'UNVERIFIED', '' }
+  end
+  local liveGrant = redis.call('get', KEYS[2]) or ''
+  if liveGrant == '' or liveGrant ~= ARGV[1] then
+    return { 'GRANT_MISMATCH', '' }
+  end
+  redis.call('set', KEYS[3], ARGV[2], 'EX', tonumber(ARGV[4]))
+  redis.call('set', KEYS[4], ARGV[3], 'EX', tonumber(ARGV[4]))
+  redis.call('set', KEYS[5], ARGV[1], 'EX', tonumber(ARGV[4]))
+  return { 'CLAIMED', ARGV[3] }
 `;
 
-function bookingClaimMetaKey(normalizedEmail: string): string {
-  return `booking_claim_meta:${normalizedEmail}`;
+// Atomically deduplicate/insert enquiry ID in enquiries:list, trim list, and persist claim checkpoint
+const INDEX_ENQUIRY_LUA = `
+  redis.call('lrem', KEYS[1], 0, ARGV[1])
+  redis.call('lpush', KEYS[1], ARGV[1])
+  redis.call('ltrim', KEYS[1], 0, tonumber(ARGV[2]))
+  redis.call('set', KEYS[2], ARGV[3], 'EX', tonumber(ARGV[5]))
+  redis.call('set', KEYS[3], ARGV[4], 'EX', tonumber(ARGV[5]))
+  return 1
+`;
+
+function claimStorageKey(normalizedEmail: string, grantId: string): string {
+  return `${normalizedEmail}:${grantId}`;
 }
 
-function bookingClaimJsonKey(normalizedEmail: string): string {
-  return `booking_claim:${normalizedEmail}`;
+function bookingClaimMetaKey(normalizedEmail: string, grantId: string): string {
+  return `booking_claim_meta:${normalizedEmail}:${grantId}`;
+}
+
+function bookingClaimJsonKey(normalizedEmail: string, grantId: string): string {
+  return `booking_claim:${normalizedEmail}:${grantId}`;
+}
+
+function bookingRetryKey(normalizedEmail: string, fpHash: string): string {
+  return `booking_retry:${normalizedEmail}:${fpHash}`;
+}
+
+function hashFingerprint(fingerprint: string): string {
+  return crypto.createHash('sha256').update(fingerprint).digest('hex');
 }
 
 function buildEnquiryFingerprint(lead: { name: string; phone: string; reason: string }): string {
@@ -59,7 +92,7 @@ function buildEnquiryFingerprint(lead: { name: string; phone: string; reason: st
 }
 
 function buildBookingClaimMeta(claim: BookingClaimRecord): string {
-  const fpHash = crypto.createHash('sha256').update(claim.fingerprint).digest('hex');
+  const fpHash = hashFingerprint(claim.fingerprint);
   return `${claim.completed ? '1' : '0'}|${claim.verificationGen}|${fpHash}|${claim.enquiryId}`;
 }
 
@@ -67,23 +100,48 @@ function remainingClaimTtlSeconds(claim: BookingClaimRecord): number {
   return Math.max(1, Math.min(ENQUIRY_TTL_SECONDS, Math.ceil((claim.expiresAt - Date.now()) / 1000)));
 }
 
-function setFallbackClaim(normalizedEmail: string, claim: BookingClaimRecord): void {
-  if (
-    fallbackBookingClaims.size >= MAX_FALLBACK_CLAIMS &&
-    !fallbackBookingClaims.has(normalizedEmail)
-  ) {
-    const oldest = fallbackBookingClaims.keys().next();
-    if (!oldest.done) fallbackBookingClaims.delete(oldest.value);
+function setBoundedEntry<V>(map: Map<string, V>, key: string, value: V): void {
+  if (map.size >= MAX_FALLBACK_CLAIMS && !map.has(key)) {
+    const oldest = map.keys().next();
+    if (!oldest.done) map.delete(oldest.value);
   } else {
-    fallbackBookingClaims.delete(normalizedEmail);
+    map.delete(key);
   }
-  fallbackBookingClaims.set(normalizedEmail, claim);
+  map.set(key, value);
 }
 
-async function clearBookingClaimState(normalizedEmail: string): Promise<void> {
-  fallbackBookingClaims.delete(normalizedEmail);
+function setFallbackClaim(normalizedEmail: string, claim: BookingClaimRecord): void {
+  const key = claimStorageKey(normalizedEmail, claim.verificationGen);
+  setBoundedEntry(fallbackBookingClaims, key, claim);
+  const retryKey = `${normalizedEmail}:${hashFingerprint(claim.fingerprint)}`;
+  if (!claim.completed) {
+    setBoundedEntry(fallbackRetryGrants, retryKey, claim.verificationGen);
+  } else {
+    fallbackRetryGrants.delete(retryKey);
+  }
+}
+
+async function clearBookingClaimState(
+  normalizedEmail: string,
+  grantId: string,
+  fpHash?: string
+): Promise<void> {
+  fallbackBookingClaims.delete(claimStorageKey(normalizedEmail, grantId));
+  if (fpHash) {
+    const retryMapKey = `${normalizedEmail}:${fpHash}`;
+    if (fallbackRetryGrants.get(retryMapKey) === grantId) {
+      fallbackRetryGrants.delete(retryMapKey);
+    }
+  }
+  const keysToDelete = [
+    bookingClaimMetaKey(normalizedEmail, grantId),
+    bookingClaimJsonKey(normalizedEmail, grantId),
+  ];
+  if (fpHash) {
+    keysToDelete.push(bookingRetryKey(normalizedEmail, fpHash));
+  }
   try {
-    await redisClient.del(bookingClaimMetaKey(normalizedEmail), bookingClaimJsonKey(normalizedEmail));
+    await redisClient.del(...keysToDelete);
   } catch {
     // Best-effort cleanup
   }
@@ -91,11 +149,24 @@ async function clearBookingClaimState(normalizedEmail: string): Promise<void> {
 
 async function saveBookingClaimState(normalizedEmail: string, claim: BookingClaimRecord): Promise<void> {
   const ttl = remainingClaimTtlSeconds(claim);
+  const fpHash = hashFingerprint(claim.fingerprint);
   try {
-    await redisClient.set(bookingClaimMetaKey(normalizedEmail), buildBookingClaimMeta(claim), 'EX', ttl);
-    await redisClient.set(bookingClaimJsonKey(normalizedEmail), JSON.stringify(claim), 'EX', ttl);
+    await redisClient.set(
+      bookingClaimMetaKey(normalizedEmail, claim.verificationGen),
+      buildBookingClaimMeta(claim),
+      'EX',
+      ttl
+    );
+    await redisClient.set(
+      bookingClaimJsonKey(normalizedEmail, claim.verificationGen),
+      JSON.stringify(claim),
+      'EX',
+      ttl
+    );
     if (claim.completed) {
-      fallbackBookingClaims.delete(normalizedEmail);
+      await redisClient.del(bookingRetryKey(normalizedEmail, fpHash)).catch(() => {});
+      fallbackBookingClaims.delete(claimStorageKey(normalizedEmail, claim.verificationGen));
+      fallbackRetryGrants.delete(`${normalizedEmail}:${fpHash}`);
     } else {
       setFallbackClaim(normalizedEmail, claim);
     }
@@ -104,23 +175,28 @@ async function saveBookingClaimState(normalizedEmail: string, claim: BookingClai
   }
 }
 
-async function loadActiveBookingClaim(normalizedEmail: string): Promise<BookingClaimRecord | null> {
+async function loadClaimByGrant(
+  normalizedEmail: string,
+  grantId: string
+): Promise<BookingClaimRecord | null> {
+  if (!grantId) return null;
   const now = Date.now();
-  let local = fallbackBookingClaims.get(normalizedEmail) || null;
+  const mapKey = claimStorageKey(normalizedEmail, grantId);
+  let local = fallbackBookingClaims.get(mapKey) || null;
   if (local && local.expiresAt <= now) {
-    fallbackBookingClaims.delete(normalizedEmail);
+    fallbackBookingClaims.delete(mapKey);
     local = null;
   }
 
   let remote: BookingClaimRecord | null = null;
   try {
-    const raw = await redisClient.get(bookingClaimJsonKey(normalizedEmail));
+    const raw = await redisClient.get(bookingClaimJsonKey(normalizedEmail, grantId));
     if (raw) {
       const parsed = JSON.parse(raw) as BookingClaimRecord;
       if (parsed && parsed.expiresAt > now) {
         remote = parsed;
       } else {
-        await clearBookingClaimState(normalizedEmail);
+        await clearBookingClaimState(normalizedEmail, grantId);
       }
     }
   } catch {
@@ -134,10 +210,33 @@ async function loadActiveBookingClaim(normalizedEmail: string): Promise<BookingC
       ...remote,
       persisted: remote.persisted || local.persisted,
       notified: remote.notified || local.notified,
-      completed: remote.completed && local.completed,
+      completed: remote.completed || local.completed,
     };
   }
   return remote;
+}
+
+async function loadIncompleteClaimByFingerprint(
+  normalizedEmail: string,
+  fingerprint: string,
+  currentGrant: string
+): Promise<BookingClaimRecord | null> {
+  const fpHash = hashFingerprint(fingerprint);
+  let retryGrantId = fallbackRetryGrants.get(`${normalizedEmail}:${fpHash}`) || '';
+  try {
+    const remoteGrant = await redisClient.get(bookingRetryKey(normalizedEmail, fpHash));
+    if (remoteGrant) retryGrantId = remoteGrant;
+  } catch {
+    // Fall back to local retry pointer
+  }
+
+  const candidateGrantId = retryGrantId || currentGrant;
+  if (!candidateGrantId) return null;
+  const claim = await loadClaimByGrant(normalizedEmail, candidateGrantId);
+  if (!claim || claim.completed || claim.fingerprint !== fingerprint) {
+    return null;
+  }
+  return claim;
 }
 
 async function withEmailBookingLock<T>(normalizedEmail: string, fn: () => Promise<T>): Promise<T> {
@@ -160,12 +259,27 @@ async function withEmailBookingLock<T>(normalizedEmail: string, fn: () => Promis
   }
 }
 
+function recordAndCheckOtpRateLimit(normalizedEmail: string): boolean {
+  const now = Date.now();
+  const windowStart = now - OTP_SEND_WINDOW_MS;
+  const recent = (otpSendTimestamps.get(normalizedEmail) || []).filter((ts) => ts > windowStart);
+  if (recent.length >= OTP_SEND_MAX_PER_EMAIL) {
+    otpSendTimestamps.set(normalizedEmail, recent);
+    return false;
+  }
+  recent.push(now);
+  setBoundedEntry(otpSendTimestamps, normalizedEmail, recent);
+  return true;
+}
+
 /**
- * Clears in-memory pending booking claim fallback cache (used in isolated tests).
+ * Clears in-memory pending booking claims and OTP send rate limits (used in isolated tests).
  */
 export function clearPendingBookingClaims(): void {
   fallbackBookingClaims.clear();
+  fallbackRetryGrants.clear();
   emailBookingMutexes.clear();
+  otpSendTimestamps.clear();
 }
 
 /**
@@ -179,6 +293,16 @@ export const sendVerificationOtpTool = tool(
     log.start({ hasName: Boolean(name) });
 
     try {
+      const normalizedEmail = email.toLowerCase().trim();
+      if (!recordAndCheckOtpRateLimit(normalizedEmail)) {
+        log.warn('Blocked OTP dispatch due to per-email rate limit');
+        return JSON.stringify({
+          status: 'error',
+          message: 'Too many verification code requests for this email. Please wait a few minutes before requesting another code.',
+          uiAction: null,
+        });
+      }
+
       const otp = generateOtp();
       const storedHash = await storeHashedOtp(email, otp);
 
@@ -190,11 +314,16 @@ export const sendVerificationOtpTool = tool(
         throw queueError;
       }
 
-      // Preserve the queue's accepted result even if Redis marker persistence fails transiently
+      // Preserve queue acceptance on Redis errors, but reconcile against active challenge if marker returns false
       let markerPersisted = false;
+      let supersededDispatched: boolean | null = null;
       for (let attempt = 0; attempt < 2 && !markerPersisted; attempt++) {
         try {
-          await markOtpDispatched(email, storedHash);
+          const marked = await markOtpDispatched(email, storedHash);
+          if (!marked) {
+            supersededDispatched = await hasDispatchedOtp(email);
+            break;
+          }
           markerPersisted = true;
         } catch (markerError: any) {
           if (attempt === 1) {
@@ -205,6 +334,32 @@ export const sendVerificationOtpTool = tool(
             });
           }
         }
+      }
+
+      if (supersededDispatched !== null) {
+        if (supersededDispatched) {
+          log.done({ status: 'sent', superseded: true, jobId });
+          return JSON.stringify({
+            status: 'sent',
+            superseded: true,
+            message: `A newer 6-digit verification code has already been dispatched to ${email}. Please enter the latest code from your email.`,
+            uiAction: {
+              type: 'otp_input',
+              title: 'Enter 6-Digit Verification Code',
+              email,
+              length: 6,
+              placeholder: '123456',
+              description: `Please enter the latest 6-digit code sent to ${email}`,
+            },
+          });
+        }
+
+        log.warn('OTP dispatch was superseded before a newer challenge was dispatched', { jobId });
+        return JSON.stringify({
+          status: 'error',
+          message: `Verification code dispatch for ${email} was superseded. Please request a new verification code.`,
+          uiAction: null,
+        });
       }
 
       log.done({ status: 'sent', jobId, markerPersisted });
@@ -310,31 +465,36 @@ export const scheduleEnquiryTool = tool(
 
       const normalizedEmail = email.toLowerCase().trim();
       const fingerprint = buildEnquiryFingerprint({ name, phone, reason });
+      const fpHash = hashFingerprint(fingerprint);
+      const { verifiedKey, verifiedGenKey } = otpRedisKeys(email);
 
       return await withEmailBookingLock(normalizedEmail, async () => {
         const verified = await isEmailVerified(email);
-        let existingClaim = await loadActiveBookingClaim(normalizedEmail);
+        const currentGen = await getVerificationGeneration(email);
+        const retryClaim = await loadIncompleteClaimByFingerprint(
+          normalizedEmail,
+          fingerprint,
+          currentGen
+        );
         let activeClaim: BookingClaimRecord | null = null;
 
-        // Reconcile/resume incomplete bookings before returning unverified (including lost consume response)
-        if (existingClaim && !existingClaim.completed && existingClaim.fingerprint === fingerprint) {
-          if (existingClaim.persisted) {
-            const existingEnquiry = await redisClient.get(`enquiry:${existingClaim.enquiryId}`);
+        // Reconcile/resume incomplete bookings for this fingerprint before returning unverified
+        if (retryClaim) {
+          if (retryClaim.persisted) {
+            const existingEnquiry = await redisClient.get(`enquiry:${retryClaim.enquiryId}`);
             if (existingEnquiry) {
-              activeClaim = existingClaim;
+              activeClaim = retryClaim;
             } else {
-              await clearBookingClaimState(normalizedEmail);
-              existingClaim = null;
+              await clearBookingClaimState(normalizedEmail, retryClaim.verificationGen, fpHash);
             }
-          } else if (verified) {
-            activeClaim = existingClaim;
-          } else {
-            await clearBookingClaimState(normalizedEmail);
-            existingClaim = null;
+          } else if (verified && currentGen && retryClaim.verificationGen === currentGen) {
+            activeClaim = retryClaim;
+          } else if (!verified) {
+            await clearBookingClaimState(normalizedEmail, retryClaim.verificationGen, fpHash);
           }
         }
 
-        if (!activeClaim && !verified) {
+        if (!activeClaim && (!verified || !currentGen)) {
           log.done({ status: 'unverified' });
           return JSON.stringify({
             status: 'unverified',
@@ -343,69 +503,95 @@ export const scheduleEnquiryTool = tool(
         }
 
         if (!activeClaim) {
-          if (existingClaim && !existingClaim.completed && existingClaim.fingerprint !== fingerprint) {
+          // Check whether this exact grant already holds a different/completed claim without touching older grants
+          const existingGrantClaim = await loadClaimByGrant(normalizedEmail, currentGen);
+          if (
+            existingGrantClaim &&
+            (existingGrantClaim.completed || existingGrantClaim.fingerprint !== fingerprint)
+          ) {
             return JSON.stringify({
               status: 'error',
-              message: 'A booking is already in progress for this verification. Please retry the original booking or verify a new code.',
+              message: 'This email verification was already claimed by another booking. Please request a new verification code.',
             });
           }
 
-          const currentGen = await getVerificationGeneration(email);
-          const candidateClaim: BookingClaimRecord = {
-            enquiryId: uuidv4(),
-            fingerprint,
-            verificationGen: currentGen,
-            persisted: false,
-            notified: false,
-            completed: false,
-            expiresAt: Date.now() + ENQUIRY_TTL_SECONDS * 1000,
-          };
+          const attemptClaim = async (): Promise<BookingClaimRecord | string> => {
+            const candidateClaim: BookingClaimRecord = {
+              enquiryId: uuidv4(),
+              fingerprint,
+              verificationGen: currentGen,
+              persisted: false,
+              notified: false,
+              completed: false,
+              expiresAt: Date.now() + ENQUIRY_TTL_SECONDS * 1000,
+            };
 
-          const [claimStatus, claimJson] = (await redisClient.eval(
-            CLAIM_BOOKING_LUA,
-            2,
-            bookingClaimMetaKey(normalizedEmail),
-            bookingClaimJsonKey(normalizedEmail),
-            buildBookingClaimMeta(candidateClaim),
-            JSON.stringify(candidateClaim),
-            String(ENQUIRY_TTL_SECONDS),
-            currentGen
-          )) as [string, string];
+            const [claimStatus, claimJson] = (await redisClient.eval(
+              CLAIM_BOOKING_LUA,
+              5,
+              verifiedKey,
+              verifiedGenKey,
+              bookingClaimMetaKey(normalizedEmail, currentGen),
+              bookingClaimJsonKey(normalizedEmail, currentGen),
+              bookingRetryKey(normalizedEmail, fpHash),
+              currentGen,
+              buildBookingClaimMeta(candidateClaim),
+              JSON.stringify(candidateClaim),
+              String(ENQUIRY_TTL_SECONDS)
+            )) as [string, string];
 
-          if (claimStatus === 'EXISTING') {
-            const parsedExisting = claimJson ? (JSON.parse(claimJson) as BookingClaimRecord) : null;
-            if (!parsedExisting || parsedExisting.expiresAt <= Date.now()) {
-              await clearBookingClaimState(normalizedEmail);
-              throw new Error('Expired booking claim encountered; please retry.');
-            }
-            if (parsedExisting.fingerprint !== fingerprint || parsedExisting.completed) {
+            if (claimStatus === 'UNVERIFIED') {
               return JSON.stringify({
-                status: 'error',
-                message: 'This email verification was already claimed by another booking. Please request a new verification code.',
+                status: 'unverified',
+                message: `Email ${email} has not been verified yet. Please request a verification OTP and verify your email before scheduling the meeting.`,
               });
             }
-            if (parsedExisting.persisted) {
-              const existingEnquiry = await redisClient.get(`enquiry:${parsedExisting.enquiryId}`);
-              if (!existingEnquiry) {
-                await clearBookingClaimState(normalizedEmail);
-                const freshClaim: BookingClaimRecord = { ...candidateClaim, enquiryId: uuidv4() };
-                await saveBookingClaimState(normalizedEmail, freshClaim);
-                activeClaim = freshClaim;
-              } else {
-                activeClaim = parsedExisting;
-              }
-            } else {
-              activeClaim = parsedExisting;
+            if (claimStatus === 'GRANT_MISMATCH') {
+              return JSON.stringify({
+                status: 'error',
+                message: 'Email verification grant expired or changed. Please request a new verification code.',
+              });
             }
-          } else {
-            activeClaim = candidateClaim;
-            setFallbackClaim(normalizedEmail, activeClaim);
+            if (claimStatus === 'EXISTING') {
+              const parsedExisting = claimJson ? (JSON.parse(claimJson) as BookingClaimRecord) : null;
+              if (!parsedExisting || parsedExisting.expiresAt <= Date.now()) {
+                await clearBookingClaimState(normalizedEmail, currentGen, fpHash);
+                throw new Error('Expired booking claim encountered; please retry.');
+              }
+              if (parsedExisting.fingerprint !== fingerprint || parsedExisting.completed) {
+                return JSON.stringify({
+                  status: 'error',
+                  message: 'This email verification was already claimed by another booking. Please request a new verification code.',
+                });
+              }
+              if (parsedExisting.persisted) {
+                const existingEnquiry = await redisClient.get(`enquiry:${parsedExisting.enquiryId}`);
+                if (!existingEnquiry) {
+                  await clearBookingClaimState(normalizedEmail, currentGen, fpHash);
+                  return 'RETRY_CLAIM';
+                }
+              }
+              return parsedExisting;
+            }
+
+            setFallbackClaim(normalizedEmail, candidateClaim);
+            return candidateClaim;
+          };
+
+          let claimResult = await attemptClaim();
+          if (claimResult === 'RETRY_CLAIM') {
+            claimResult = await attemptClaim();
           }
+          if (typeof claimResult === 'string') {
+            return claimResult;
+          }
+          activeClaim = claimResult;
         }
 
         const enquiryId = activeClaim.enquiryId;
 
         if (!activeClaim.persisted) {
+          const ttl = remainingClaimTtlSeconds(activeClaim);
           const enquiryData = {
             id: enquiryId,
             name: name.trim(),
@@ -420,15 +606,25 @@ export const scheduleEnquiryTool = tool(
             `enquiry:${enquiryId}`,
             JSON.stringify(enquiryData),
             'EX',
-            remainingClaimTtlSeconds(activeClaim)
+            ttl
           );
 
-          // Add to enquiries list (bounded to latest 1000 enquiries)
-          await redisClient.lpush('enquiries:list', enquiryId);
-          await redisClient.ltrim('enquiries:list', 0, 999);
+          const persistedClaim: BookingClaimRecord = { ...activeClaim, persisted: true };
+          await redisClient.eval(
+            INDEX_ENQUIRY_LUA,
+            3,
+            'enquiries:list',
+            bookingClaimMetaKey(normalizedEmail, persistedClaim.verificationGen),
+            bookingClaimJsonKey(normalizedEmail, persistedClaim.verificationGen),
+            enquiryId,
+            '999',
+            buildBookingClaimMeta(persistedClaim),
+            JSON.stringify(persistedClaim),
+            String(ttl)
+          );
 
-          activeClaim = { ...activeClaim, persisted: true };
-          await saveBookingClaimState(normalizedEmail, activeClaim);
+          activeClaim = persistedClaim;
+          setFallbackClaim(normalizedEmail, activeClaim);
         }
 
         if (!activeClaim.notified) {
@@ -454,7 +650,7 @@ export const scheduleEnquiryTool = tool(
         }
 
         try {
-          await consumeVerifiedEmail(email);
+          await consumeVerifiedEmail(email, activeClaim.verificationGen);
         } catch (consumeError: any) {
           setFallbackClaim(normalizedEmail, activeClaim);
           log.fail(consumeError, { step: 'consume_verified_email', enquiryId });

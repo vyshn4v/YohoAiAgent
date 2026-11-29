@@ -12,6 +12,47 @@ import {
 } from '../sessionStore.js';
 import { handleSseChatStream } from '../sseChatHandler.js';
 
+const CONVERSATION_ID_PATTERN = /^[a-zA-Z0-9_-]{1,128}$/;
+const MAX_MESSAGE_LENGTH = 4000;
+const RATE_LIMIT_WINDOW_MS = 60_000;
+const RATE_LIMIT_MAX_REQUESTS = 30;
+const MAX_RATE_LIMIT_KEYS = 2000;
+const chatRateLimitBuckets = new Map<string, { count: number; resetAt: number }>();
+
+export function clearChatRateLimits(): void {
+  chatRateLimitBuckets.clear();
+}
+
+function checkChatRateLimit(req: Request, res: Response): boolean {
+  const clientIp = req.ip || req.socket?.remoteAddress || 'unknown';
+  const now = Date.now();
+  const existing = chatRateLimitBuckets.get(clientIp);
+  if (!existing || existing.resetAt <= now) {
+    if (chatRateLimitBuckets.size >= MAX_RATE_LIMIT_KEYS && !chatRateLimitBuckets.has(clientIp)) {
+      const oldest = chatRateLimitBuckets.keys().next();
+      if (!oldest.done) chatRateLimitBuckets.delete(oldest.value);
+    }
+    chatRateLimitBuckets.set(clientIp, { count: 1, resetAt: now + RATE_LIMIT_WINDOW_MS });
+    return true;
+  }
+  if (existing.count >= RATE_LIMIT_MAX_REQUESTS) {
+    res.status(429).json({ error: 'Too many requests. Please slow down and try again shortly.' });
+    return false;
+  }
+  existing.count += 1;
+  return true;
+}
+
+function validateChatMessage(raw: unknown, fieldLabel = 'Message string'): string | null {
+  if (!raw || typeof raw !== 'string' || !raw.trim()) {
+    return `${fieldLabel} is required.`;
+  }
+  if (raw.length > MAX_MESSAGE_LENGTH) {
+    return `Message must not exceed ${MAX_MESSAGE_LENGTH} characters.`;
+  }
+  return null;
+}
+
 function validateConversationId(
   raw: unknown
 ): { valid: true; value: string } | { valid: false; error: string } {
@@ -21,16 +62,25 @@ function validateConversationId(
   if (typeof raw !== 'string' || !raw.trim()) {
     return { valid: false, error: 'conversationId must be a non-empty string.' };
   }
-  return { valid: true, value: raw.trim() };
+  const trimmed = raw.trim();
+  if (!CONVERSATION_ID_PATTERN.test(trimmed)) {
+    return {
+      valid: false,
+      error: 'conversationId must be 1-128 alphanumeric, underscore, or hyphen characters.',
+    };
+  }
+  return { valid: true, value: trimmed };
 }
 
 export function createChatRouter(): Router {
   const router = Router();
 
   router.post('/api/chat/stream', async (req: Request, res: Response): Promise<void> => {
+    if (!checkChatRateLimit(req, res)) return;
     const { message } = req.body ?? {};
-    if (!message || typeof message !== 'string') {
-      res.status(400).json({ error: 'Message string is required.' });
+    const msgError = validateChatMessage(message);
+    if (msgError) {
+      res.status(400).json({ error: msgError });
       return;
     }
 
@@ -44,9 +94,11 @@ export function createChatRouter(): Router {
   });
 
   router.get('/api/chat/stream', async (req: Request, res: Response): Promise<void> => {
+    if (!checkChatRateLimit(req, res)) return;
     const message = req.query.message as string;
-    if (!message || typeof message !== 'string') {
-      res.status(400).json({ error: 'Query parameter "message" is required.' });
+    const msgError = validateChatMessage(message, 'Query parameter "message"');
+    if (msgError) {
+      res.status(400).json({ error: msgError });
       return;
     }
 
@@ -62,10 +114,12 @@ export function createChatRouter(): Router {
   router.post('/api/chat', async (req: Request, res: Response): Promise<void> => {
     let log: ReturnType<typeof createNodeLogger> | undefined;
     try {
+      if (!checkChatRateLimit(req, res)) return;
       const { message } = req.body ?? {};
 
-      if (!message || typeof message !== 'string') {
-        res.status(400).json({ error: 'Message string is required.' });
+      const msgError = validateChatMessage(message);
+      if (msgError) {
+        res.status(400).json({ error: msgError });
         return;
       }
 

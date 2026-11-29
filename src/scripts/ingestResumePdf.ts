@@ -17,17 +17,23 @@ export function parseArgs(argv: string[]): { filePath: string } {
   return { filePath: path.resolve(process.cwd(), 'data/resume.pdf') };
 }
 
+let ingestInFlight: Promise<{ success: boolean; count: number; message: string }> | null = null;
+
 /**
  * Extracts raw text from a PDF buffer using PDFParse.
  */
 export async function extractPdfText(buffer: Buffer): Promise<{ text: string; pages: number }> {
   const parser = new PDFParse({ data: buffer });
-  const textResult = await parser.getText();
-  const info = await parser.getInfo();
-  return {
-    text: typeof textResult === 'string' ? textResult : (textResult as any)?.text || '',
-    pages: (info as any)?.numPages || 1,
-  };
+  try {
+    const textResult = await parser.getText();
+    const info = await parser.getInfo();
+    return {
+      text: typeof textResult === 'string' ? textResult : (textResult as any)?.text || '',
+      pages: (info as any)?.numPages || 1,
+    };
+  } finally {
+    await (parser as any).destroy?.().catch(() => {});
+  }
 }
 
 /**
@@ -110,9 +116,21 @@ export function chunkResumeText(text: string): Array<{ title: string; content: s
 }
 
 /**
- * Main PDF Ingestion runner.
+ * Main PDF Ingestion runner (serialized in-process so concurrent calls do not race on index/replace).
  */
 export async function ingestResumePdf(customPath?: string): Promise<{ success: boolean; count: number; message: string }> {
+  const run = (ingestInFlight ?? Promise.resolve()).then(() => runIngestResumePdf(customPath));
+  ingestInFlight = run.catch(() => ({ success: false, count: 0, message: 'Ingestion failed' }));
+  try {
+    return await run;
+  } finally {
+    if (ingestInFlight === run) {
+      ingestInFlight = null;
+    }
+  }
+}
+
+async function runIngestResumePdf(customPath?: string): Promise<{ success: boolean; count: number; message: string }> {
   const hasCliFile = process.argv.includes('--file');
   let targetPath = customPath || parseArgs(process.argv).filePath;
 

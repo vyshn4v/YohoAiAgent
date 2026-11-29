@@ -5,13 +5,11 @@ import { createRedisConnection } from '../services/redisClient.js';
 import { EmailJobData } from '../queues/emailQueue.js';
 import { buildLeadNotificationEmail, buildOtpEmail } from './emailTemplates.js';
 
-let transporter: nodemailer.Transporter | null = null;
+let transporterPromise: Promise<nodemailer.Transporter> | null = null;
 
-async function getTransporter(): Promise<nodemailer.Transporter> {
-  if (transporter) return transporter;
-
+async function createTransporter(): Promise<nodemailer.Transporter> {
   if (config.smtp.host && config.smtp.user) {
-    transporter = nodemailer.createTransport({
+    const smtpTransporter = nodemailer.createTransport({
       host: config.smtp.host,
       port: config.smtp.port,
       secure: config.smtp.secure,
@@ -21,12 +19,12 @@ async function getTransporter(): Promise<nodemailer.Transporter> {
       },
     });
     console.log('[EmailWorker] Configured production SMTP transport.');
-    return transporter;
+    return smtpTransporter;
   }
 
   try {
     const testAccount = await nodemailer.createTestAccount();
-    transporter = nodemailer.createTransport({
+    const etherealTransporter = nodemailer.createTransport({
       host: 'smtp.ethereal.email',
       port: 587,
       secure: false,
@@ -36,12 +34,21 @@ async function getTransporter(): Promise<nodemailer.Transporter> {
       },
     });
     console.log(`[EmailWorker] Using Ethereal test account: ${testAccount.user}`);
+    return etherealTransporter;
   } catch {
-    transporter = nodemailer.createTransport({ jsonTransport: true });
     console.log('[EmailWorker] Using JSON logging fallback transport.');
+    return nodemailer.createTransport({ jsonTransport: true });
   }
+}
 
-  return transporter;
+async function getTransporter(): Promise<nodemailer.Transporter> {
+  if (!transporterPromise) {
+    transporterPromise = createTransporter().catch((err) => {
+      transporterPromise = null;
+      throw err;
+    });
+  }
+  return transporterPromise;
 }
 
 export function startEmailWorker(): Worker<EmailJobData> {

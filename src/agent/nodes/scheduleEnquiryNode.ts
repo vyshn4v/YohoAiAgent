@@ -231,7 +231,9 @@ async function handleBookingOrOtpDispatchFlow(params: {
     log.done({ outcome: isSent ? 'otp_dispatched' : 'otp_dispatch_failed', status: otpParsed.status });
 
     const replyMsg = isSent
-      ? `A 6-digit verification code has been dispatched to ${leadInfo.email}! 🔐 Please enter the code here to confirm. Vyshnav personally replies within 24 hours!`
+      ? otpParsed.superseded
+        ? `A newer 6-digit verification code was already sent to ${leadInfo.email}. Please enter the latest code here to confirm. Vyshnav personally replies within 24 hours!`
+        : `A 6-digit verification code has been dispatched to ${leadInfo.email}! 🔐 Please enter the code here to confirm. Vyshnav personally replies within 24 hours!`
       : `Failed to send verification code to ${leadInfo.email}. Please try again later.`;
 
     return buildScheduleReply(replyMsg, leadInfo, {
@@ -346,6 +348,16 @@ export async function scheduleEnquiryNode(
         );
       }
 
+      if (!z.string().email().safeParse(mergedLeadInfo.email.trim()).success) {
+        log.warn('Invalid email format present during OTP verification');
+        log.done({ outcome: 'invalid_email_format' });
+        return buildScheduleReply(
+          'Please share a valid email address associated with your verification code.',
+          { ...mergedLeadInfo, email: undefined },
+          { isVerified: false }
+        );
+      }
+
       return await handleOtpVerificationFlow({
         email: mergedLeadInfo.email,
         otp: resolvedOtp,
@@ -369,6 +381,16 @@ export async function scheduleEnquiryNode(
       );
     }
 
+    if (!z.string().email().safeParse(mergedLeadInfo.email!.trim()).success) {
+      log.warn('Invalid email format extracted during scheduling');
+      log.done({ outcome: 'invalid_email_format' });
+      return buildScheduleReply(
+        'Please share a valid email address so I can send your 6-digit verification code.',
+        { ...mergedLeadInfo, email: undefined },
+        { isVerified: false }
+      );
+    }
+
     return await handleBookingOrOtpDispatchFlow({
       leadInfo: {
         name: mergedLeadInfo.name!,
@@ -389,6 +411,8 @@ export async function scheduleEnquiryNode(
       intent: 'schedule_enquiry',
       finalMessage: errorMessage,
       messages: [new AIMessage(errorMessage)],
+      uiAction: null,
+      confirmedEnquiryId: null,
     };
   }
 }

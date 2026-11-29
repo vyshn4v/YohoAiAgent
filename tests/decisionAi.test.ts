@@ -14,6 +14,7 @@ import { AIMessage, HumanMessage } from '@langchain/core/messages';
 import * as pgVectorService from '../src/services/pgVectorService.js';
 import * as otpService from '../src/services/otpService.js';
 import * as emailQueue from '../src/queues/emailQueue.js';
+import { redisClient } from '../src/services/redisClient.js';
 
 describe('Decision AI & 4-Tier Model Routing', () => {
   beforeEach(() => {
@@ -23,6 +24,9 @@ describe('Decision AI & 4-Tier Model Routing', () => {
   describe('greetingSmallModelNode (Small Model: gemini-flash-lite)', () => {
     it('should generate a friendly Yoho greeting without touching the vector database', async () => {
       const vectorSearchSpy = vi.spyOn(pgVectorService, 'searchResumeChunks');
+      vi.spyOn(ChatOpenAI.prototype, 'invoke').mockResolvedValueOnce(
+        new AIMessage('Good morning! I am Yoho, Vyshnav P C’s AI assistant.') as any
+      );
 
       const state = {
         messages: [new HumanMessage('Hello! Good morning!')],
@@ -231,6 +235,7 @@ describe('Decision AI & 4-Tier Model Routing', () => {
     });
 
     it('resets isVerified on email change and verifies subsequent OTP regardless of action label', async () => {
+      vi.spyOn(redisClient, 'get').mockResolvedValue(null);
       vi.spyOn(otpService, 'isEmailVerified').mockResolvedValueOnce(false);
       vi.spyOn(otpService, 'hasDispatchedOtp').mockResolvedValueOnce(false);
       vi.spyOn(otpService, 'storeHashedOtp').mockResolvedValueOnce('hashed');
@@ -348,6 +353,7 @@ describe('Decision AI & 4-Tier Model Routing', () => {
 
     it('retries OTP dispatch when an active hash was not dispatched, but reuses after successful dispatch', async () => {
       vi.spyOn(console, 'error').mockImplementation(() => {});
+      vi.spyOn(redisClient, 'get').mockResolvedValue(null);
       vi.spyOn(otpService, 'isEmailVerified').mockResolvedValue(false);
 
       const activeMock = vi.spyOn(otpService, 'hasActiveOtp').mockResolvedValue(true);

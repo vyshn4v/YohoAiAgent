@@ -1,4 +1,11 @@
 /**
+ * Strips CR/LF and control characters from strings used in email headers and plain-text lines.
+ */
+function sanitizeEmailHeader(value: string): string {
+  return String(value).replace(/[\r\n\x00-\x1f\x7f]+/g, ' ').trim();
+}
+
+/**
  * Escapes HTML special characters to prevent HTML injection in outbound emails.
  */
 export function escapeHtml(value: string): string {
@@ -11,14 +18,16 @@ export function escapeHtml(value: string): string {
 }
 
 export function buildOtpEmail(params: { name?: string; otp: string }) {
-  const safeName = params.name ? escapeHtml(params.name) : '';
-  const safeOtp = escapeHtml(params.otp);
-  const greeting = params.name ? `Hello ${params.name},` : 'Hello,';
+  const cleanName = params.name ? sanitizeEmailHeader(params.name) : '';
+  const cleanOtp = sanitizeEmailHeader(params.otp);
+  const safeName = cleanName ? escapeHtml(cleanName) : '';
+  const safeOtp = escapeHtml(cleanOtp);
+  const greeting = cleanName ? `Hello ${cleanName},` : 'Hello,';
   const htmlGreeting = safeName ? `Hello ${safeName},` : 'Hello,';
 
   return {
-    subject: `${params.otp} is your verification code for meeting enquiry`,
-    text: `${greeting}\n\nYour 6-digit email verification code is: ${params.otp}\n\nThis code will expire in 5 minutes. If you did not request this, please ignore this email.`,
+    subject: `${cleanOtp} is your verification code for meeting enquiry`,
+    text: `${greeting}\n\nYour 6-digit email verification code is: ${cleanOtp}\n\nThis code will expire in 5 minutes. If you did not request this, please ignore this email.`,
     html: `
             <div style="font-family: Arial, sans-serif; padding: 20px; color: #333; max-width: 500px; border: 1px solid #e0e0e0; border-radius: 8px;">
               <h2 style="color: #2b6cb0;">Email Verification</h2>
@@ -41,14 +50,17 @@ export function buildLeadNotificationEmail(params: {
   phone: string;
   reason: string;
 }) {
-  const safeName = escapeHtml(params.name);
-  const safeEmail = escapeHtml(params.email);
-  const safePhone = escapeHtml(params.phone);
+  const cleanName = sanitizeEmailHeader(params.name);
+  const cleanEmail = sanitizeEmailHeader(params.email);
+  const cleanPhone = sanitizeEmailHeader(params.phone);
+  const safeName = escapeHtml(cleanName);
+  const safeEmail = escapeHtml(cleanEmail);
+  const safePhone = escapeHtml(cleanPhone);
   const safeReason = escapeHtml(params.reason);
 
   return {
-    subject: `New Meeting Lead: ${params.name} (${params.email})`,
-    text: `New verified enquiry received!\n\nName: ${params.name}\nEmail: ${params.email}\nPhone: ${params.phone}\nReason:\n${params.reason}\n\nReminder: You promised to respond within 24 hours!`,
+    subject: `New Meeting Lead: ${cleanName} (${cleanEmail})`,
+    text: `New verified enquiry received!\n\nName: ${cleanName}\nEmail: ${cleanEmail}\nPhone: ${cleanPhone}\nReason:\n${params.reason}\n\nReminder: You promised to respond within 24 hours!`,
     html: `
             <div style="font-family: Arial, sans-serif; padding: 20px; color: #333; max-width: 600px; border: 1px solid #e0e0e0; border-radius: 8px;">
               <h2 style="color: #2b6cb0;">New Verified Meeting Lead</h2>

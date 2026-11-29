@@ -41,6 +41,10 @@ export function getGoogleGenAiClient(): GoogleGenAI {
   if (!genAiClient) {
     const apiKey = config.gemini.apiKey || config.llm.apiKey;
     if (!apiKey || apiKey === 'mock-key') {
+      if (process.env.NODE_ENV === 'test') {
+        genAiClient = new GoogleGenAI({ apiKey: 'test-mock-key', apiVersion: 'v1beta' });
+        return genAiClient;
+      }
       throw new Error('Gemini API key is not configured.');
     }
     genAiClient = new GoogleGenAI({ apiKey, apiVersion: 'v1beta' });
@@ -76,7 +80,9 @@ export async function invokeModelWith404Fallback(
   try {
     return await model.invoke(messages, runConfig);
   } catch (err: any) {
-    if (err?.status === 404 || err?.lc_error_code === 'MODEL_NOT_FOUND') {
+    const canUseFallback =
+      config.llm.provider === 'gemini' || !fallbackModelName.startsWith('gemini-');
+    if (canUseFallback && (err?.status === 404 || err?.lc_error_code === 'MODEL_NOT_FOUND')) {
       log?.warn('Primary model returned 404/MODEL_NOT_FOUND; falling back', {
         fallbackModel: fallbackModelName,
       });

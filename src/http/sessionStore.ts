@@ -9,7 +9,7 @@ export const LOCK_TTL_MS = 60_000;
 const LOCK_WAIT_TIMEOUT_MS = 30_000;
 const LOCK_RETRY_DELAY_MS = 50;
 
-const GLOBAL_FENCE_KEY = 'session:global_fence';
+const GLOBAL_FENCE_KEY = 'session_meta:global_fence';
 
 const ACQUIRE_LOCK_LUA = `
   if redis.call('set', KEYS[1], ARGV[1], 'PX', tonumber(ARGV[2]), 'NX') then
@@ -414,8 +414,10 @@ export async function withConversationLock<T>(
     }
 
     let lastRenewedAt = Date.now();
+    let renewing = false;
     renewTimer = setInterval(async () => {
-      if (leaseLost || redisClient.status === 'end') return;
+      if (leaseLost || renewing || redisClient.status === 'end') return;
+      renewing = true;
       try {
         const renewed = await redisClient.eval(
           RENEW_LOCK_LUA,
@@ -437,6 +439,8 @@ export async function withConversationLock<T>(
         createNodeLogger('SessionStore', conversationId).warn('Redis lock renewal failed', {
           error: formatErrorDetails(err),
         });
+      } finally {
+        renewing = false;
       }
     }, renewIntervalMs);
     renewTimer.unref();

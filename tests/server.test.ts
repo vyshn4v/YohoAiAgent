@@ -5,6 +5,7 @@ import { agentGraph, GRAPH_RUN_NAME } from '../src/agent/graph.js';
 import * as ingestModule from '../src/scripts/ingestResumePdf.js';
 import { redisClient } from '../src/services/redisClient.js';
 import * as sessionStore from '../src/http/sessionStore.js';
+import { clearChatRateLimits } from '../src/http/routes/chatRoutes.js';
 import { Server } from 'http';
 
 describe('Express REST API Endpoints', () => {
@@ -28,6 +29,7 @@ describe('Express REST API Endpoints', () => {
     } else {
       process.env.ADMIN_API_KEY = originalAdminApiKey;
     }
+    clearChatRateLimits();
     vi.restoreAllMocks();
   });
 
@@ -36,11 +38,6 @@ describe('Express REST API Endpoints', () => {
     await new Promise<void>((resolve) => {
       server.close(() => resolve());
     });
-    try {
-      redisClient.disconnect();
-    } catch {
-      // ignore
-    }
   });
 
   it('GET /api/docs.json should serve OpenAPI JSON schema', async () => {
@@ -91,7 +88,7 @@ describe('Express REST API Endpoints', () => {
     const sessionGetSpy = vi.spyOn(sessionStore, 'getConversationSession');
     const lockSpy = vi.spyOn(sessionStore, 'withConversationLock');
 
-    for (const badId of ['', '   ', 123, null, ['a', 'b']]) {
+    for (const badId of ['', '   ', 123, null, ['a', 'b'], 'global_fence:evil', 'x'.repeat(129)]) {
       const postRes = await fetch(`${baseUrl}/api/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -109,6 +106,13 @@ describe('Express REST API Endpoints', () => {
       expect(streamPostRes.headers.get('content-type')).not.toContain('text/event-stream');
     }
 
+    const oversizedMessageRes = await fetch(`${baseUrl}/api/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: 'a'.repeat(4001), conversationId: 'valid-conv-1' }),
+    });
+    expect(oversizedMessageRes.status).toBe(400);
+
     const emptyQueryStream = await fetch(`${baseUrl}/api/chat/stream?message=hi&conversationId=`);
     expect(emptyQueryStream.status).toBe(400);
     expect(emptyQueryStream.headers.get('content-type')).not.toContain('text/event-stream');
@@ -122,6 +126,7 @@ describe('Express REST API Endpoints', () => {
     expect(lockSpy).not.toHaveBeenCalled();
 
     // Trims valid non-empty conversationId consistently across lock and session retrieval
+    vi.spyOn(redisClient, 'eval').mockResolvedValue(1 as any);
     sessionGetSpy.mockResolvedValueOnce({
       messages: [],
       leadInfo: {},
@@ -150,6 +155,31 @@ describe('Express REST API Endpoints', () => {
   });
 
   it('POST /api/chat/stream should stream SSE tokens and non-empty done reply with CORS headers', async () => {
+    vi.spyOn(sessionStore, 'withConversationLock').mockImplementationOnce(async (_id, fn) => fn());
+    vi.spyOn(sessionStore, 'getConversationSession').mockResolvedValueOnce({
+      messages: [],
+      leadInfo: {},
+      isVerified: false,
+      updatedAt: Date.now(),
+    });
+    vi.spyOn(sessionStore, 'saveConversationSession').mockResolvedValueOnce();
+    vi.spyOn(agentGraph, 'streamEvents').mockImplementationOnce(async function* () {
+      yield { event: 'on_chain_start', metadata: { langgraph_node: 'decision_router' } } as any;
+      yield {
+        event: 'on_chain_end',
+        name: GRAPH_RUN_NAME,
+        data: {
+          output: {
+            intent: 'greeting',
+            leadInfo: {},
+            isVerified: false,
+            uiAction: null,
+            messages: [new AIMessage('Hello from Yoho!')],
+          },
+        },
+      } as any;
+    } as any);
+
     const res = await fetch(`${baseUrl}/api/chat/stream`, {
       method: 'POST',
       headers: {
@@ -178,13 +208,35 @@ describe('Express REST API Endpoints', () => {
     expect(doneMatch).toBeTruthy();
     const donePayload = JSON.parse(doneMatch![1]);
     expect(donePayload.conversationId).toBe('sse-session-1');
-    expect(typeof donePayload.reply).toBe('string');
-    expect(donePayload.reply.trim().length).toBeGreaterThan(0);
-
-    await redisClient.del('session:sse-session-1');
+    expect(donePayload.reply).toBe('Hello from Yoho!');
   });
 
   it('GET /api/chat/stream should stream SSE for native EventSource requests with subdomain CORS', async () => {
+    vi.spyOn(sessionStore, 'withConversationLock').mockImplementationOnce(async (_id, fn) => fn());
+    vi.spyOn(sessionStore, 'getConversationSession').mockResolvedValueOnce({
+      messages: [],
+      leadInfo: {},
+      isVerified: false,
+      updatedAt: Date.now(),
+    });
+    vi.spyOn(sessionStore, 'saveConversationSession').mockResolvedValueOnce();
+    vi.spyOn(agentGraph, 'streamEvents').mockImplementationOnce(async function* () {
+      yield { event: 'on_chain_start', metadata: { langgraph_node: 'decision_router' } } as any;
+      yield {
+        event: 'on_chain_end',
+        name: GRAPH_RUN_NAME,
+        data: {
+          output: {
+            intent: 'greeting',
+            leadInfo: {},
+            isVerified: false,
+            uiAction: null,
+            messages: [new AIMessage('Hi via GET SSE!')],
+          },
+        },
+      } as any;
+    } as any);
+
     const res = await fetch(
       `${baseUrl}/api/chat/stream?message=hi&conversationId=sse-session-2`,
       {
@@ -209,6 +261,23 @@ describe('Express REST API Endpoints', () => {
   });
 
   it('POST /api/chat should return agent reply and intent', async () => {
+    vi.spyOn(sessionStore, 'withConversationLock').mockImplementationOnce(async (_id, fn) => fn());
+    vi.spyOn(sessionStore, 'getConversationSession').mockResolvedValueOnce({
+      messages: [],
+      leadInfo: {},
+      isVerified: false,
+      updatedAt: Date.now(),
+    });
+    vi.spyOn(sessionStore, 'saveConversationSession').mockResolvedValueOnce();
+    vi.spyOn(agentGraph, 'invoke').mockResolvedValueOnce({
+      intent: 'profile_query',
+      messages: [new AIMessage('Vyshnav uses TypeScript, LangGraph, and PostgreSQL pgvector.')],
+      leadInfo: {},
+      isVerified: false,
+      uiAction: null,
+      retrievedDocs: [{ id: '1', score: 0.9, text: 'TypeScript', metadata: {} }],
+    } as any);
+
     const res = await fetch(`${baseUrl}/api/chat`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -220,10 +289,27 @@ describe('Express REST API Endpoints', () => {
 
     expect(res.status).toBe(200);
     const data = await res.json();
-    expect(data.reply).toBeDefined();
-    expect(data.reply.length).toBeGreaterThan(0);
+    expect(data.reply).toContain('LangGraph');
     expect(data.conversationId).toBe('test-session-123');
     expect(data.intent).toBe('profile_query');
+  });
+
+  it('enforces per-IP rate limiting on chat routes with 429', async () => {
+    for (let i = 0; i < 30; i++) {
+      const ok = await fetch(`${baseUrl}/api/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      expect(ok.status).toBe(400);
+    }
+
+    const throttled = await fetch(`${baseUrl}/api/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: 'hi', conversationId: 'rate-limit-1' }),
+    });
+    expect(throttled.status).toBe(429);
   });
 
   it('requires ADMIN_API_KEY on GET /api/enquiries and POST /api/ingest and batches enquiry reads', async () => {
@@ -339,6 +425,7 @@ describe('Express REST API Endpoints', () => {
   });
 
   it('POST /api/chat/stream emits status, tokens, ui_action, done, and saves completed session', async () => {
+    vi.spyOn(redisClient, 'eval').mockResolvedValue(1 as any);
     vi.spyOn(sessionStore, 'getConversationSession').mockResolvedValueOnce({
       messages: [],
       leadInfo: {},
@@ -398,6 +485,7 @@ describe('Express REST API Endpoints', () => {
       }
     });
 
+    vi.spyOn(redisClient, 'eval').mockResolvedValue(1 as any);
     vi.spyOn(sessionStore, 'getConversationSession').mockResolvedValueOnce({
       messages: [],
       leadInfo: {},

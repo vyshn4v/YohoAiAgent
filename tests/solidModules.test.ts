@@ -377,7 +377,7 @@ describe('SOLID Module Unit Tests', () => {
           "if redis.call('set', KEYS[1], ARGV[1], 'PX', tonumber(ARGV[2]), 'NX') then local nextFence = redis.call('incr', KEYS[2]) local savedFence = tonumber(redis.call('get', KEYS[3]) or '0') if nextFence <= savedFence then nextFence = savedFence + 1 redis.call('set', KEYS[2], tostring(nextFence)) end return nextFence end return nil",
           3,
           'session_lock:conv-stale',
-          'session:global_fence',
+          'session_meta:global_fence',
           'session_saved_fence:conv-stale',
           replicaBToken,
           '1000'
@@ -410,7 +410,9 @@ describe('SOLID Module Unit Tests', () => {
         );
 
         releaseStaleSave();
-        await expect(staleTurn).rejects.toThrow(StaleSessionLockError);
+        await expect(staleTurn).rejects.toThrow(
+          'Conversation lock expired or was claimed by another turn.'
+        );
 
         const finalSession = await getConversationSession('conv-stale');
         expect(finalSession.leadInfo.name).toBe('New');
@@ -573,6 +575,20 @@ describe('SOLID Module Unit Tests', () => {
       expect(leadMail.html).toContain('&lt;img src=x onerror=alert(1)&gt;');
       expect(leadMail.html).toContain('Discuss &lt;AI&gt;');
       expect(leadMail.html).not.toContain('<img');
+    });
+
+    it('strips CR/LF characters from email subjects to prevent header injection', () => {
+      const leadMail = buildLeadNotificationEmail({
+        name: "Alice\r\nBcc: attacker@evil.com",
+        email: "alice@example.com\n",
+        phone: '+1 555-0100',
+        reason: 'Project chat',
+      });
+      expect(leadMail.subject).not.toMatch(/[\r\n]/);
+
+      const otpMail = buildOtpEmail({ name: "Bob\r\nSubject: Hijacked", otp: '123456' });
+      expect(otpMail.subject).not.toMatch(/[\r\n]/);
+      expect(otpMail.text).not.toContain('\r');
     });
   });
 });

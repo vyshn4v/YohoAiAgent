@@ -39,12 +39,20 @@ export function getPgPool(): pg.Pool {
   return pool;
 }
 
+function getValidatedDimension(): number {
+  const dimension = config.postgres.dimension || 768;
+  if (!Number.isInteger(dimension) || dimension <= 0 || dimension > 16000) {
+    throw new Error(`Invalid PGVECTOR_DIMENSION: ${dimension}`);
+  }
+  return dimension;
+}
+
 /**
  * Initializes the single table for resume chunks and ensures vector extension is created.
  */
 export async function initPgVectorTable(): Promise<boolean> {
   const p = getPgPool();
-  const dimension = config.postgres.dimension || 768;
+  const dimension = getValidatedDimension();
 
   try {
     // 1. Ensure pgvector extension

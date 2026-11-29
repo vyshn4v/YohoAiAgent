@@ -156,8 +156,11 @@ export function createSystemRouter(): Router {
       if (ids.length > 0) {
         const values = await redisClient.mget(ids.map((id) => `enquiry:${id}`));
         for (const data of values) {
-          if (data) {
+          if (!data) continue;
+          try {
             enquiries.push(JSON.parse(data));
+          } catch {
+            // Skip malformed enquiry JSON so one corrupted entry does not break admin listing
           }
         }
       }

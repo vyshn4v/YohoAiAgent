@@ -1,13 +1,16 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { Redis } from 'ioredis';
 import {
   CONSUME_OTP_LUA,
   consumeVerifiedEmail,
   generateOtp,
+  getVerificationGeneration,
   hashOtp,
   hasDispatchedOtp,
   isEmailVerified,
   markEmailVerified,
   markOtpDispatched,
+  recordPendingOtpDispatch,
   storeHashedOtp,
   verifyEnteredOtp,
 } from '../src/services/otpService.js';
@@ -97,7 +100,7 @@ describe('OTP Service', () => {
 
       if (s.includes("'true'") && keyCount === 6) {
         const [otpKey, attemptsKey, verifiedKey, dispatchedKey, recentlyVerifiedKey, verifiedGenKey] = keys;
-        const [expectedHash] = args;
+        const [expectedHash, _vTtl, _rTtl, _gTtl, grantId] = args;
         if (redisStore.get(otpKey) !== expectedHash) {
           return 0 as any;
         }
@@ -107,7 +110,19 @@ describe('OTP Service', () => {
         redisStore.set(verifiedKey, 'true');
         redisStore.set(recentlyVerifiedKey, expectedHash);
         const nextGen = parseInt(redisStore.get(verifiedGenKey) || '0', 10) + 1;
-        redisStore.set(verifiedGenKey, String(nextGen));
+        redisStore.set(verifiedGenKey, grantId || String(nextGen));
+        return 1 as any;
+      }
+
+      if (keyCount === 3 && s.includes('currentGrant')) {
+        const [verifiedKey, recentlyVerifiedKey, verifiedGenKey] = keys;
+        const [expectedGrant] = args;
+        const currentGrant = redisStore.get(verifiedGenKey) || '';
+        if (!currentGrant || currentGrant !== expectedGrant) {
+          return 0 as any;
+        }
+        redisStore.delete(verifiedKey);
+        redisStore.delete(recentlyVerifiedKey);
         return 1 as any;
       }
 
@@ -278,6 +293,9 @@ describe('OTP Service', () => {
     );
 
     expect(parallelResults.every((r) => !r.success)).toBe(true);
+    const invalidCodeResponses = parallelResults.filter((r) =>
+      r.message.includes('Invalid code.')
+    );
     const invalidated = parallelResults.filter((r) =>
       r.message.includes('Too many incorrect attempts')
     );
@@ -286,6 +304,7 @@ describe('OTP Service', () => {
         r.message.includes('Too many incorrect attempts') ||
         r.message.includes('No active OTP found')
     );
+    expect(invalidCodeResponses).toHaveLength(4);
     expect(invalidated.length).toBeGreaterThanOrEqual(1);
     expect(postInvalidationRejections.length).toBeGreaterThanOrEqual(4);
     expect(redisStore.has(`otp:${testEmail}`)).toBe(false);
@@ -353,57 +372,122 @@ describe('OTP Service', () => {
     expect(await isEmailVerified(testEmail)).toBe(true);
   });
 
-  it('executes production CONSUME_OTP_LUA atomically against Redis so only one concurrent redemption succeeds', async () => {
-    vi.restoreAllMocks();
-    const uniqueEmail = `redis-lua-${Date.now()}@example.com`;
-    const otpKey = `otp:${uniqueEmail}`;
-    const attemptsKey = `otp_attempts:${uniqueEmail}`;
-    const verifiedKey = `verified_email:${uniqueEmail}`;
-    const dispatchedKey = `otp_dispatched:${uniqueEmail}`;
-    const recentlyVerifiedKey = `otp_recent:${uniqueEmail}`;
-    const verifiedGenKey = `verified_gen:${uniqueEmail}`;
-    const hashed = hashOtp(uniqueEmail, '654321');
+  it('distinguishes false dispatch-marker reconciliation from Redis errors in hasDispatchedOtp', async () => {
+    const hashA = await storeHashedOtp(testEmail, '111111');
+    recordPendingOtpDispatch(testEmail, hashA);
 
-    try {
-      await redisClient.set(otpKey, hashed, 'EX', 60);
-      await redisClient.set(attemptsKey, '0', 'EX', 60);
+    // Transient Redis write failure preserves pending marker so code A is still reusable
+    const origEval = redisClient.eval.bind(redisClient);
+    vi.spyOn(redisClient, 'eval').mockRejectedValueOnce(new Error('Redis timeout'));
+    expect(await hasDispatchedOtp(testEmail)).toBe(true);
 
-      let releaseBarrier!: () => void;
-      const barrier = new Promise<void>((resolve) => {
-        releaseBarrier = resolve;
+    // Restored Redis lets code A reconcile cleanly
+    vi.spyOn(redisClient, 'eval').mockImplementation(origEval);
+    expect(await hasDispatchedOtp(testEmail)).toBe(true);
+
+    // If a concurrent resend replaces otpKey before reconciliation writes, false triggers re-read
+    const hashA2 = await storeHashedOtp(testEmail, '222222');
+    recordPendingOtpDispatch(testEmail, hashA2);
+    const hashB = hashOtp(testEmail, '333333');
+    vi.spyOn(redisClient, 'get').mockImplementationOnce(async (key: any) =>
+      String(key).startsWith('otp:') ? hashA2 : null
+    );
+    // Simulate Redis holding undispatched hashB when MARK_OTP_DISPATCHED_LUA runs
+    redisStore.set(`otp:${testEmail}`, hashB);
+    expect(await hasDispatchedOtp(testEmail)).toBe(false);
+
+    // Once hashB itself is marked dispatched, re-read detects it as active & dispatched
+    recordPendingOtpDispatch(testEmail, hashA2);
+    vi.spyOn(redisClient, 'get').mockImplementationOnce(async (key: any) =>
+      String(key).startsWith('otp:') ? hashA2 : null
+    );
+    await markOtpDispatched(testEmail, hashB);
+    expect(await hasDispatchedOtp(testEmail)).toBe(true);
+  });
+
+  it('assigns unique grant IDs per verification and skips consumption if grant is missing or newer', async () => {
+    await storeHashedOtp(testEmail, '123456');
+    expect((await verifyEnteredOtp(testEmail, '123456')).success).toBe(true);
+    const grant1 = await getVerificationGeneration(testEmail);
+    expect(grant1).toBeTruthy();
+
+    await storeHashedOtp(testEmail, '654321');
+    expect((await verifyEnteredOtp(testEmail, '654321')).success).toBe(true);
+    const grant2 = await getVerificationGeneration(testEmail);
+    expect(grant2).toBeTruthy();
+    expect(grant2).not.toBe(grant1);
+
+    // Stale grant1 cannot consume grant2's verification
+    expect(await consumeVerifiedEmail(testEmail, grant1)).toBe(false);
+    expect(await isEmailVerified(testEmail)).toBe(true);
+
+    // Matching grant2 consumes cleanly
+    expect(await consumeVerifiedEmail(testEmail, grant2)).toBe(true);
+    expect(await isEmailVerified(testEmail)).toBe(false);
+  });
+
+  it.skipIf(!process.env.TEST_REDIS_URL)(
+    'executes production CONSUME_OTP_LUA atomically against an isolated TEST_REDIS_URL fixture',
+    async () => {
+      vi.restoreAllMocks();
+      const isolatedRedis = new Redis(process.env.TEST_REDIS_URL!, {
+        maxRetriesPerRequest: null,
+        enableReadyCheck: false,
       });
-      const contenders = Array.from({ length: 5 }, async () => {
-        await barrier;
-        return redisClient.eval(
-          CONSUME_OTP_LUA,
-          6,
+      const uniqueEmail = `redis-lua-${Date.now()}@example.com`;
+      const otpKey = `otp:${uniqueEmail}`;
+      const attemptsKey = `otp_attempts:${uniqueEmail}`;
+      const verifiedKey = `verified_email:${uniqueEmail}`;
+      const dispatchedKey = `otp_dispatched:${uniqueEmail}`;
+      const recentlyVerifiedKey = `otp_recent:${uniqueEmail}`;
+      const verifiedGenKey = `verified_gen:${uniqueEmail}`;
+      const hashed = hashOtp(uniqueEmail, '654321');
+      const grantId = 'grant-lua-test';
+
+      try {
+        await isolatedRedis.set(otpKey, hashed, 'EX', 60);
+        await isolatedRedis.set(attemptsKey, '0', 'EX', 60);
+
+        let releaseBarrier!: () => void;
+        const barrier = new Promise<void>((resolve) => {
+          releaseBarrier = resolve;
+        });
+        const contenders = Array.from({ length: 5 }, async () => {
+          await barrier;
+          return isolatedRedis.eval(
+            CONSUME_OTP_LUA,
+            6,
+            otpKey,
+            attemptsKey,
+            verifiedKey,
+            dispatchedKey,
+            recentlyVerifiedKey,
+            verifiedGenKey,
+            hashed,
+            '60',
+            '10',
+            '120',
+            grantId
+          );
+        });
+        releaseBarrier();
+        const results = (await Promise.all(contenders)).map(Number);
+
+        expect(results.filter((v) => v === 1)).toHaveLength(1);
+        expect(results.filter((v) => v === 0)).toHaveLength(4);
+        expect(await isolatedRedis.get(verifiedKey)).toBe('true');
+        expect(await isolatedRedis.get(verifiedGenKey)).toBe(grantId);
+      } finally {
+        await isolatedRedis.del(
           otpKey,
           attemptsKey,
           verifiedKey,
           dispatchedKey,
           recentlyVerifiedKey,
-          verifiedGenKey,
-          hashed,
-          '60',
-          '10',
-          '120'
+          verifiedGenKey
         );
-      });
-      releaseBarrier();
-      const results = (await Promise.all(contenders)).map(Number);
-
-      expect(results.filter((v) => v === 1)).toHaveLength(1);
-      expect(results.filter((v) => v === 0)).toHaveLength(4);
-      expect(await redisClient.get(verifiedKey)).toBe('true');
-    } finally {
-      await redisClient.del(
-        otpKey,
-        attemptsKey,
-        verifiedKey,
-        dispatchedKey,
-        recentlyVerifiedKey,
-        verifiedGenKey
-      );
+        await isolatedRedis.quit();
+      }
     }
-  });
+  );
 });
