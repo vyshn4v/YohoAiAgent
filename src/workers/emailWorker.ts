@@ -52,51 +52,62 @@ async function getTransporter(): Promise<Transporter> {
   return transporterPromise;
 }
 
+/**
+ * Processes one email job from BullMQ (decrypts OTP or renders lead notification email).
+ */
+export async function processEmailJob(
+  data: EmailJobData,
+  mailer: Transporter,
+  jobId?: string
+): Promise<{ messageId?: string; email?: string }> {
+  console.log(`[EmailWorker] Processing job ${jobId ?? 'unknown'} (type: ${data.type})...`);
+
+  if (data.type === 'otp_email') {
+    const { email, name, encryptedOtp } = data;
+    const otp = decryptOtpPayload(encryptedOtp);
+    const template = buildOtpEmail({ name, otp });
+    const info = await mailer.sendMail({
+      from: config.smtp.from,
+      to: email,
+      ...template,
+    });
+
+    await markOtpDispatched(email, hashOtp(email, otp)).catch(() => {});
+
+    console.log(`[EmailWorker] OTP email delivered to ${email}. Message ID: ${info.messageId}`);
+    const previewUrl = nodemailer.getTestMessageUrl(info);
+    if (previewUrl) {
+      console.log(`[EmailWorker] Ethereal Preview URL: ${previewUrl}`);
+    }
+    if (config.nodeEnv === 'development') {
+      console.log(`[DEV ONLY] OTP for ${email}: >>> ${otp} <<<`);
+    }
+    return { messageId: info.messageId, email };
+  }
+
+  if (data.type === 'lead_notification') {
+    const template = buildLeadNotificationEmail(data);
+    const info = await mailer.sendMail({
+      from: config.smtp.from,
+      to: config.hostEmail,
+      ...template,
+    });
+
+    console.log(`[EmailWorker] Lead notification delivered to host (${config.hostEmail}).`);
+    return { messageId: info.messageId };
+  }
+
+  throw new Error('Unknown job data type');
+}
+
 export function startEmailWorker(): Worker<EmailJobData> {
   const connection = createRedisConnection();
 
   const worker = new Worker<EmailJobData>(
     'email-queue',
     async (job: Job<EmailJobData>) => {
-      console.log(`[EmailWorker] Processing job ${job.id} (type: ${job.data.type})...`);
       const mailer = await getTransporter();
-
-      if (job.data.type === 'otp_email') {
-        const { email, name, encryptedOtp } = job.data;
-        const otp = decryptOtpPayload(encryptedOtp);
-        const template = buildOtpEmail({ name, otp });
-        const info = await mailer.sendMail({
-          from: config.smtp.from,
-          to: email,
-          ...template,
-        });
-
-        await markOtpDispatched(email, hashOtp(email, otp)).catch(() => {});
-
-        console.log(`[EmailWorker] OTP email delivered to ${email}. Message ID: ${info.messageId}`);
-        const previewUrl = nodemailer.getTestMessageUrl(info);
-        if (previewUrl) {
-          console.log(`[EmailWorker] Ethereal Preview URL: ${previewUrl}`);
-        }
-        if (config.nodeEnv === 'development') {
-          console.log(`[DEV ONLY] OTP for ${email}: >>> ${otp} <<<`);
-        }
-        return { messageId: info.messageId, email };
-      }
-
-      if (job.data.type === 'lead_notification') {
-        const template = buildLeadNotificationEmail(job.data);
-        const info = await mailer.sendMail({
-          from: config.smtp.from,
-          to: config.hostEmail,
-          ...template,
-        });
-
-        console.log(`[EmailWorker] Lead notification delivered to host (${config.hostEmail}).`);
-        return { messageId: info.messageId };
-      }
-
-      throw new Error('Unknown job data type');
+      return await processEmailJob(job.data, mailer, job.id ? String(job.id) : undefined);
     },
     {
       connection,

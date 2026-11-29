@@ -1,7 +1,7 @@
 import { Worker, Job } from 'bullmq';
 import { createRedisConnection } from '../services/redisClient.js';
 import { EnquiryJobData } from '../queues/enquiryQueue.js';
-import { initEnquiryTable, saveEnquiry } from '../services/enquiryService.js';
+import { saveEnquiry } from '../services/enquiryService.js';
 import { enqueueLeadNotification } from '../queues/emailQueue.js';
 import { createNodeLogger } from '../utils/nodeLogger.js';
 
@@ -32,16 +32,10 @@ export async function processEnquiryJob(
 export function startEnquiryWorker(): Worker<EnquiryJobData> {
   const redisConnection = createRedisConnection();
   const log = createNodeLogger('EnquiryWorker');
-  let tableReady = false;
 
   const worker = new Worker<EnquiryJobData>(
     'enquiry-queue',
     async (job: Job<EnquiryJobData>) => {
-      // Ensure table exists if server booted before PostgreSQL became ready
-      if (!tableReady) {
-        tableReady = await initEnquiryTable();
-      }
-
       await processEnquiryJob(job.data, log);
     },
     {

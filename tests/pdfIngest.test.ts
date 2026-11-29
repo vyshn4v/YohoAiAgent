@@ -1,11 +1,20 @@
-import { describe, it, expect } from 'vitest';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import { PDFParse } from 'pdf-parse';
+import { describe, it, expect, vi, afterEach } from 'vitest';
 import {
   chunkResumeText,
   ingestResumePdf,
   parseArgs,
 } from '../src/scripts/ingestResumePdf.js';
+import * as embeddingService from '../src/services/embeddingService.js';
+import * as pgVectorService from '../src/services/pgVectorService.js';
 
 describe('Resume PDF Ingestion Pipeline', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
   it('should parse command-line arguments for custom file paths', () => {
     const args = parseArgs(['node', 'script.js', '--file', 'custom/my_resume.pdf']);
     expect(args.filePath).toContain('my_resume.pdf');
@@ -57,5 +66,29 @@ Brototype Institute of Technology
     expect(result.count).toBe(0);
     expect(result.message).toContain('No resume PDF found');
     expect(result.message).toContain('Please place your resume file');
+  });
+
+  it('stops cleanly before generating embeddings when initPgVectorTable returns false', async () => {
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    const tmpPdf = path.join(os.tmpdir(), `test-resume-${Date.now()}.pdf`);
+    fs.writeFileSync(tmpPdf, '%PDF-1.4\n%%EOF');
+
+    vi.spyOn(PDFParse.prototype, 'getText').mockResolvedValueOnce({
+      text: 'TECHNICAL SKILLS\nTypeScript, LangGraph, PostgreSQL',
+    } as any);
+    vi.spyOn(PDFParse.prototype, 'getInfo').mockResolvedValueOnce({ numPages: 1 } as any);
+    vi.spyOn(PDFParse.prototype, 'destroy').mockResolvedValueOnce(undefined as any);
+    vi.spyOn(pgVectorService, 'initPgVectorTable').mockResolvedValueOnce(false);
+    const embedSpy = vi.spyOn(embeddingService, 'generateTextEmbedding');
+
+    try {
+      const result = await ingestResumePdf(tmpPdf);
+      expect(result.success).toBe(false);
+      expect(result.count).toBe(0);
+      expect(result.message).toContain('Could not initialize PostgreSQL');
+      expect(embedSpy).not.toHaveBeenCalled();
+    } finally {
+      fs.rmSync(tmpPdf, { force: true });
+    }
   });
 });

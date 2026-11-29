@@ -86,12 +86,20 @@ const providerConfigs: Record<string, { apiKey: string; model: string; baseUrl: 
 
 const activeLlmConfig = providerConfigs[resolvedProvider] || providerConfigs.openrouter;
 
-function resolveOtpSecret(): string {
-  if (process.env.OTP_SECRET) return process.env.OTP_SECRET;
-  if (process.env.NODE_ENV === 'production') {
-    throw new Error('FATAL: OTP_SECRET environment variable must be set in production.');
+export function resolveOtpSecret(env: Record<string, string | undefined> = process.env): string {
+  const raw = (env.OTP_SECRET || '').trim();
+  const isPlaceholder =
+    raw.startsWith('replace_with_') || raw.startsWith('your_') || raw.length < 16;
+
+  if (raw && (env.NODE_ENV !== 'production' || !isPlaceholder)) {
+    return raw;
   }
-  if (process.env.NODE_ENV !== 'test') {
+  if (env.NODE_ENV === 'production') {
+    throw new Error(
+      'FATAL: OTP_SECRET must be set to a strong non-placeholder secret (at least 16 characters) in production.'
+    );
+  }
+  if (env.NODE_ENV !== 'test') {
     console.warn(
       '[Security] OTP_SECRET is not set; using an ephemeral startup secret. Set OTP_SECRET in .env before deploying or running standalone workers.'
     );
@@ -102,6 +110,12 @@ function resolveOtpSecret(): string {
 export const config = {
   port: parseInt(process.env.PORT || '3000', 10),
   nodeEnv: process.env.NODE_ENV || 'development',
+  trustProxy:
+    process.env.TRUST_PROXY === 'true'
+      ? 1
+      : /^\d+$/.test(process.env.TRUST_PROXY || '')
+      ? parseInt(process.env.TRUST_PROXY!, 10)
+      : false,
 
   llm: {
     provider: resolvedProvider,

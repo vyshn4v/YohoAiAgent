@@ -11,6 +11,8 @@ import * as enquiryQueue from '../src/queues/enquiryQueue.js';
 import * as enquiryService from '../src/services/enquiryService.js';
 import { getPgPool, closePgPool } from '../src/services/pgVectorService.js';
 import { processEnquiryJob } from '../src/workers/enquiryWorker.js';
+import { processEmailJob } from '../src/workers/emailWorker.js';
+import { resolveOtpSecret } from '../src/config/index.js';
 import { redisClient } from '../src/services/redisClient.js';
 
 function createToolRedisMock() {
@@ -132,6 +134,7 @@ describe('Agent Tools', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
     clearPendingBookingClaims();
+    enquiryService.resetEnquiryTableState();
   });
 
   describe('sendVerificationOtpTool', () => {
@@ -318,6 +321,23 @@ describe('Agent Tools', () => {
       const parsed = JSON.parse(res);
       expect(parsed.status).toBe('missing_fields');
       expect(verifiedSpy).not.toHaveBeenCalled();
+    });
+
+    it('rejects oversized contact fields cleanly without enqueueing', async () => {
+      vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const enqueueSpy = vi.spyOn(enquiryQueue, 'enqueueEnquiry');
+
+      const res = await scheduleEnquiryTool.invoke({
+        name: 'A'.repeat(256),
+        email: 'john@example.com',
+        phone: '+1 555-0100',
+        reason: 'Valid reason',
+      });
+
+      const parsed = JSON.parse(res);
+      expect(parsed.status).toBe('invalid_fields');
+      expect(parsed.message).toContain('255');
+      expect(enqueueSpy).not.toHaveBeenCalled();
     });
 
     it('should enqueue enquiry to BullMQ (not direct Redis), promise 24-hour response, and consume verified email once', async () => {
@@ -688,6 +708,22 @@ describe('Agent Tools', () => {
         reason: 'Team Workshop',
       });
     });
+
+    it('self-heals enquiries table initialization on listEnquiries after cold-boot startup miss', async () => {
+      const pool = getPgPool();
+      const querySpy = vi
+        .spyOn(pool, 'query')
+        .mockResolvedValueOnce({ rows: [] } as any)
+        .mockResolvedValueOnce({ rows: [] } as any)
+        .mockResolvedValueOnce({ rows: [] } as any)
+        .mockResolvedValueOnce({ rows: [{ total: 0 }] } as any)
+        .mockResolvedValueOnce({ rows: [] } as any);
+
+      const res = await enquiryService.listEnquiries(1, 20);
+      expect(res).toEqual({ total: 0, enquiries: [] });
+      expect(querySpy).toHaveBeenCalledWith(expect.stringContaining('CREATE TABLE IF NOT EXISTS enquiries'));
+      await closePgPool();
+    });
   });
 
   describe('emailQueue durable deduplication and BullMQ-safe jobId', () => {
@@ -751,6 +787,52 @@ describe('Agent Tools', () => {
       expect(typeof jobData.encryptedOtp).toBe('string');
       expect(jobData.encryptedOtp).not.toContain('654321');
       expect(emailQueue.decryptOtpPayload(jobData.encryptedOtp)).toBe('654321');
+    });
+
+    it('emailWorker decrypts encryptedOtp, sends OTP mail, and reconciles dispatch marker', async () => {
+      vi.spyOn(console, 'log').mockImplementation(() => {});
+      const encryptedOtp = emailQueue.encryptOtpPayload('739201');
+      const sendMailSpy = vi.fn().mockResolvedValueOnce({ messageId: 'msg-otp-1' });
+      const markSpy = vi.spyOn(otpService, 'markOtpDispatched').mockResolvedValueOnce(true);
+
+      const result = await processEmailJob(
+        {
+          type: 'otp_email',
+          email: 'worker@example.com',
+          name: 'Alex',
+          encryptedOtp,
+        },
+        { sendMail: sendMailSpy } as any,
+        'job-otp-1'
+      );
+
+      expect(result).toEqual({ messageId: 'msg-otp-1', email: 'worker@example.com' });
+      expect(sendMailSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          to: 'worker@example.com',
+          subject: expect.stringContaining('739201'),
+        })
+      );
+      expect(markSpy).toHaveBeenCalledWith(
+        'worker@example.com',
+        otpService.hashOtp('worker@example.com', '739201')
+      );
+    });
+
+    it('rejects missing, short, and .env.example placeholder OTP_SECRET values in production', () => {
+      expect(() => resolveOtpSecret({ NODE_ENV: 'production' })).toThrow('OTP_SECRET');
+      expect(() =>
+        resolveOtpSecret({
+          NODE_ENV: 'production',
+          OTP_SECRET: 'replace_with_a_strong_random_secret_in_production',
+        })
+      ).toThrow('OTP_SECRET');
+      expect(() =>
+        resolveOtpSecret({ NODE_ENV: 'production', OTP_SECRET: 'too-short' })
+      ).toThrow('OTP_SECRET');
+
+      const prodSecret = 'a_real_random_32_byte_secret_for_prod';
+      expect(resolveOtpSecret({ NODE_ENV: 'production', OTP_SECRET: prodSecret })).toBe(prodSecret);
     });
   });
 });

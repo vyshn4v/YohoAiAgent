@@ -20,6 +20,8 @@ import { consumeRedisRateLimit, redisClient } from '../services/redisClient.js';
 import { createNodeLogger } from '../utils/nodeLogger.js';
 
 const ENQUIRY_TTL_SECONDS = 86400 * 30; // 30 days
+const MAX_CONTACT_FIELD_LENGTH = 255;
+const MAX_REASON_LENGTH = 4000;
 const OTP_SEND_WINDOW_MS = 10 * 60 * 1000;
 const OTP_SEND_MAX_PER_EMAIL = 5;
 // shortcut: single-process mutex serializes same-email bookings in this replica; CLAIM_BOOKING_LUA enforces Redis grant exclusivity across replicas
@@ -372,6 +374,19 @@ export const scheduleEnquiryTool = tool(
         return JSON.stringify({
           status: 'missing_fields',
           message: 'All details (name, email, phone, and reason) are required to schedule an enquiry.',
+        });
+      }
+
+      if (
+        name.trim().length > MAX_CONTACT_FIELD_LENGTH ||
+        email.trim().length > MAX_CONTACT_FIELD_LENGTH ||
+        phone.trim().length > MAX_CONTACT_FIELD_LENGTH ||
+        reason.trim().length > MAX_REASON_LENGTH
+      ) {
+        log.warn('Blocked enquiry scheduling due to field length limit');
+        return JSON.stringify({
+          status: 'invalid_fields',
+          message: `Contact fields (name, email, phone) must be at most ${MAX_CONTACT_FIELD_LENGTH} characters and reason at most ${MAX_REASON_LENGTH} characters.`,
         });
       }
 

@@ -164,8 +164,15 @@ async function runIngestResumePdf(customPath?: string): Promise<{ success: boole
     const textChunks = chunkResumeText(rawText);
     console.log(`🧩 Segmented into ${textChunks.length} logical chunk(s).`);
 
-    // Ensure table exists in PostgreSQL
-    await initPgVectorTable();
+    // Ensure table & pgvector extension exist BEFORE spending Gemini embedding API calls
+    const tableReady = await initPgVectorTable();
+    if (!tableReady) {
+      return {
+        success: false,
+        count: 0,
+        message: 'Could not initialize PostgreSQL resume_chunks table (ensure the pgvector extension is installed).',
+      };
+    }
 
     // Generate vector embeddings using gemini-embedding-2
     console.log(`🧠 Generating vector embeddings using gemini-embedding-2...`);

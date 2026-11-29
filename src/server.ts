@@ -10,6 +10,9 @@ import { redisClient } from './services/redisClient.js';
 import { ActiveWorkers, startAllWorkers, stopAllWorkers } from './workers/index.js';
 
 export const app = express();
+if (config.trustProxy) {
+  app.set('trust proxy', config.trustProxy);
+}
 
 app.use(cors(corsOptions));
 app.use(express.json());

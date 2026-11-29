@@ -11,6 +11,17 @@ export interface EnquiryRecord {
   createdAt: string;
 }
 
+let tableReady = false;
+let initPromise: Promise<boolean> | null = null;
+
+/**
+ * Resets cached table initialization state (used in isolated tests).
+ */
+export function resetEnquiryTableState(): void {
+  tableReady = false;
+  initPromise = null;
+}
+
 /**
  * Ensures the enquiries table and its indexes exist in PostgreSQL.
  * Safe to call on every startup — uses CREATE IF NOT EXISTS.
@@ -21,11 +32,11 @@ export async function initEnquiryTable(): Promise<boolean> {
     await p.query(`
       CREATE TABLE IF NOT EXISTS enquiries (
         id         UUID PRIMARY KEY,
-        name       VARCHAR(255) NOT NULL,
-        email      VARCHAR(255) NOT NULL,
-        phone      VARCHAR(255) NOT NULL,
-        reason     TEXT         NOT NULL,
-        status     VARCHAR(50)  NOT NULL DEFAULT 'confirmed',
+        name       TEXT        NOT NULL,
+        email      TEXT        NOT NULL,
+        phone      TEXT        NOT NULL,
+        reason     TEXT        NOT NULL,
+        status     VARCHAR(50) NOT NULL DEFAULT 'confirmed',
         created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
       );
     `);
@@ -35,8 +46,10 @@ export async function initEnquiryTable(): Promise<boolean> {
     await p.query(`
       CREATE INDEX IF NOT EXISTS enquiries_email_idx ON enquiries (email);
     `);
+    tableReady = true;
     return true;
   } catch (error: any) {
+    tableReady = false;
     createNodeLogger('EnquiryService').warn('Could not initialize enquiries table', {
       error: error.message,
     });
@@ -44,10 +57,24 @@ export async function initEnquiryTable(): Promise<boolean> {
   }
 }
 
+async function ensureEnquiryTable(): Promise<void> {
+  if (tableReady) return;
+  if (!initPromise) {
+    initPromise = initEnquiryTable().finally(() => {
+      initPromise = null;
+    });
+  }
+  const ok = await initPromise;
+  if (!ok) {
+    throw new Error('Could not initialize enquiries table in PostgreSQL.');
+  }
+}
+
 /**
  * Persists a confirmed enquiry. Idempotent — a duplicate ID is silently ignored.
  */
 export async function saveEnquiry(record: EnquiryRecord): Promise<void> {
+  await ensureEnquiryTable();
   const p = getPgPool();
   await p.query(
     `INSERT INTO enquiries (id, name, email, phone, reason, status, created_at)
@@ -64,6 +91,7 @@ export async function listEnquiries(
   page: number,
   limit: number
 ): Promise<{ enquiries: EnquiryRecord[]; total: number }> {
+  await ensureEnquiryTable();
   const p = getPgPool();
   const offset = (page - 1) * limit;
   const [countResult, rowsResult] = await Promise.all([
