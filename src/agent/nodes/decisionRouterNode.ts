@@ -7,8 +7,10 @@ import { getGoogleGenAiClient } from '../llm/modelFactory.js';
 import { AgentStateType } from '../state.js';
 import {
   buildDecisionInput,
+  getLastAssistantMessage,
   getLastUserMessage,
   invokeTraceable,
+  isAwaitingOtpPrompt,
 } from '../utils/messageUtils.js';
 
 const OUT_OF_SCOPE_REPLY =
@@ -82,6 +84,19 @@ export async function decisionRouterNode(
   });
 
   try {
+    // Zero-token fast route for bare 6-digit OTP submissions when awaiting verification
+    if (
+      /^\d{6}$/.test(lastMessage.trim()) &&
+      state.leadInfo?.email &&
+      isAwaitingOtpPrompt(getLastAssistantMessage(state.messages), state.uiAction)
+    ) {
+      log.done({ intent: 'schedule_enquiry', nextNode: 'schedule_enquiry', shortcut: 'bare_otp' });
+      return {
+        intent: 'schedule_enquiry',
+        extractedKeywords: lastMessage,
+      };
+    }
+
     const decisionInput = buildDecisionInput(state.messages, lastMessage);
     const intent = await invokeTraceable(tracedCallDecisionModel, runConfig, decisionInput);
     const mappedIntent = intent === 'knowledge_query' ? 'profile_query' : intent;

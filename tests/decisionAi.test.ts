@@ -9,6 +9,7 @@ import {
   scheduleEnquiryNode,
 } from '../src/agent/nodes.js';
 import { extractOtpFromLastMessage } from '../src/agent/nodes/scheduleEnquiryNode.js';
+import { buildDecisionInput } from '../src/agent/utils/messageUtils.js';
 import { agentGraph } from '../src/agent/graph.js';
 import { AIMessage, HumanMessage } from '@langchain/core/messages';
 import * as pgVectorService from '../src/services/pgVectorService.js';
@@ -398,6 +399,71 @@ describe('Decision AI & 4-Tier Model Routing', () => {
       expect(enqueueSpy).toHaveBeenCalledTimes(1);
       expect(String(reuseRes.messages![0].content)).toContain('already sent');
       expect(activeMock).not.toHaveBeenCalled();
+    });
+
+    it('saves tokens by bypassing Decision/Extractor LLMs on bare OTP and capping prompt history windows', async () => {
+      const ai = getGoogleGenAiClient();
+      const decisionSpy = vi.spyOn(ai.decisions, 'create');
+      const extractorInvokeSpy = vi.fn().mockResolvedValue({
+        name: null,
+        email: null,
+        phone: null,
+        reason: null,
+        otp: null,
+        action: 'request_info',
+      });
+      const extractorSpy = vi
+        .spyOn(ChatOpenAI.prototype, 'withStructuredOutput')
+        .mockReturnValue({ invoke: extractorInvokeSpy } as any);
+      const verifySpy = vi.spyOn(otpService, 'verifyEnteredOtp').mockResolvedValueOnce({
+        success: false,
+        message: 'Invalid code.',
+      });
+
+      const otpState = {
+        messages: [
+          new AIMessage('Please enter the 6-digit verification code sent to alice@example.com.'),
+          new HumanMessage('654321'),
+        ],
+        leadInfo: { email: 'alice@example.com' },
+        isVerified: false,
+      } as any;
+
+      const routed = await decisionRouterNode(otpState);
+      expect(routed.intent).toBe('schedule_enquiry');
+      expect(decisionSpy).not.toHaveBeenCalled();
+
+      await scheduleEnquiryNode(otpState);
+      expect(verifySpy).toHaveBeenCalledWith('alice@example.com', '654321');
+      expect(extractorSpy).not.toHaveBeenCalled();
+
+      // Long previous assistant reply is truncated cleanly in buildDecisionInput
+      const longReply = 'X'.repeat(600);
+      const compactDecisionInput = buildDecisionInput(
+        [new AIMessage(longReply), new HumanMessage('yes please')],
+        'yes please'
+      );
+      expect(compactDecisionInput.length).toBeLessThan(350);
+
+      // scheduleEnquiryNode caps conversationContext to the last 6 messages
+      await scheduleEnquiryNode({
+        messages: [
+          new HumanMessage('OLD_RAG_MESSAGE_01'),
+          new AIMessage('OLD_RAG_REPLY_01'),
+          new HumanMessage('MSG_3'),
+          new AIMessage('MSG_4'),
+          new HumanMessage('MSG_5'),
+          new AIMessage('MSG_6'),
+          new HumanMessage('MSG_7'),
+          new HumanMessage('MSG_8'),
+        ],
+        leadInfo: { name: 'Alice' },
+        isVerified: false,
+      } as any);
+      const promptSent = extractorInvokeSpy.mock.calls[0]?.[0] as string;
+      expect(promptSent).not.toContain('OLD_RAG_MESSAGE_01');
+      expect(promptSent).toContain('MSG_8');
+      expect(promptSent).toContain('Known details: name=Alice');
     });
   });
 });

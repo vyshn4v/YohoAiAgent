@@ -44,8 +44,37 @@ export function getLastUserMessage(messages: BaseMessage[]): string {
 }
 
 /**
- * Builds contextual input for the decision router by including the immediately preceding
- * assistant prompt when available, so follow-up answers (e.g. a name or OTP) stay in context.
+ * Extracts the plain-text content of the most recent assistant (AIMessage) turn.
+ */
+export function getLastAssistantMessage(messages: BaseMessage[]): string {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i] instanceof AIMessage || messages[i]._getType() === 'ai') {
+      return contentToString(messages[i].content);
+    }
+  }
+  return '';
+}
+
+const MAX_DECISION_PREV_CHARS = 240;
+
+/**
+ * Returns true if the active UI action or previous assistant reply is prompting the visitor for a 6-digit OTP.
+ */
+export function isAwaitingOtpPrompt(
+  lastAssistantText: string,
+  uiAction?: Record<string, any> | null
+): boolean {
+  return (
+    uiAction?.type === 'otp_input' ||
+    /verification\s+code|verification\s+failed|invalid\s+code|\botp\b|6-digit\s+code/i.test(
+      lastAssistantText
+    )
+  );
+}
+
+/**
+ * Builds contextual input for the decision router by including a short slice of the immediately
+ * preceding assistant prompt when available, avoiding redundant prompt tokens from long replies.
  */
 export function buildDecisionInput(messages: BaseMessage[], lastUserMessage: string): string {
   let lastHumanIdx = -1;
@@ -60,7 +89,11 @@ export function buildDecisionInput(messages: BaseMessage[], lastUserMessage: str
     if (messages[i] instanceof AIMessage || messages[i]._getType() === 'ai') {
       const prevContent = contentToString(messages[i].content).trim();
       if (prevContent) {
-        return `Previous assistant message: "${prevContent}"\nLatest user message: "${lastUserMessage}"`;
+        const compactPrev =
+          prevContent.length > MAX_DECISION_PREV_CHARS
+            ? `${prevContent.slice(0, MAX_DECISION_PREV_CHARS)}...`
+            : prevContent;
+        return `Previous assistant message: "${compactPrev}"\nLatest user message: "${lastUserMessage}"`;
       }
       break;
     }

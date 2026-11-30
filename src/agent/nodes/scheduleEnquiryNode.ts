@@ -11,7 +11,13 @@ import {
 import { createNodeLogger, NodeLogger } from '../../utils/nodeLogger.js';
 import { getGreetingSmallModel } from '../llm/modelFactory.js';
 import { AgentStateType, LeadInfo } from '../state.js';
-import { contentToString, getLastUserMessage, parseToolOutput } from '../utils/messageUtils.js';
+import {
+  contentToString,
+  getLastAssistantMessage,
+  getLastUserMessage,
+  isAwaitingOtpPrompt,
+  parseToolOutput,
+} from '../utils/messageUtils.js';
 
 type RequiredLeadField = 'name' | 'email' | 'phone' | 'reason';
 
@@ -274,15 +280,39 @@ export async function scheduleEnquiryNode(
   });
 
   try {
+    // Zero-token fast path when visitor enters a bare 6-digit OTP and email is already known
+    const trimmedLast = lastMessage.trim();
+    if (
+      /^\d{6}$/.test(trimmedLast) &&
+      state.leadInfo?.email &&
+      !state.isVerified &&
+      z.string().email().safeParse(state.leadInfo.email.trim()).success
+    ) {
+      return await handleOtpVerificationFlow({
+        email: state.leadInfo.email,
+        otp: trimmedLast,
+        leadInfo: state.leadInfo,
+        log,
+        runConfig,
+        setStep,
+      });
+    }
+
     setStep('extract_contact_fields');
     log.step('Extracting contact details and action', { model: modelName });
     const extractor = getGreetingSmallModel(0).withStructuredOutput(contactSchema);
-    const conversationContext = state.messages
+    const recentMessages = state.messages.slice(-6);
+    const conversationContext = recentMessages
       .map(
         (m) => `${m._getType() === 'human' ? 'User' : 'Assistant'}: ${contentToString(m.content)}`
       )
       .join('\n');
-    const extractionPrompt = `Extract the visitor's own contact details (name, email, phone, reason) from the conversation below, and extract otp ONLY if a 6-digit OTP appears in the LATEST user message (never copy an old OTP from earlier messages). Note: Vyshnav P C is the portfolio owner; if the visitor provides their own name when asked (even if it is Vyshnav), extract it as name.\n\n${
+    const knownSummary = Object.entries(state.leadInfo || {})
+      .filter(([, val]) => Boolean(val && String(val).trim()))
+      .map(([k, v]) => `${k}=${v}`)
+      .join(', ');
+    const knownPrefix = knownSummary ? `Known details: ${knownSummary}\n` : '';
+    const extractionPrompt = `Extract visitor details (name, email, phone, reason) and otp ONLY if a 6-digit code appears in the LATEST message. Ignore Vyshnav P C unless the visitor gives it as their own name.\n${knownPrefix}\n${
       conversationContext || lastMessage
     }`;
     const extracted = await extractor.invoke(extractionPrompt, runConfig);
@@ -295,16 +325,9 @@ export async function scheduleEnquiryNode(
       ...(extracted.reason ? { reason: extracted.reason } : {}),
     };
 
-    const lastAssistantMsg = [...state.messages]
-      .reverse()
-      .find((m) => m._getType() === 'ai');
-    const lastAssistantText = lastAssistantMsg ? contentToString(lastAssistantMsg.content) : '';
+    const lastAssistantText = getLastAssistantMessage(state.messages);
     const expectingOtp =
-      Boolean(mergedLeadInfo.email) &&
-      (state.uiAction?.type === 'otp_input' ||
-        /verification\s+code|verification\s+failed|invalid\s+code|\botp\b|6-digit\s+code/i.test(
-          lastAssistantText
-        ));
+      Boolean(mergedLeadInfo.email) && isAwaitingOtpPrompt(lastAssistantText, state.uiAction);
     const regexOtp = extractOtpFromLastMessage(lastMessage, expectingOtp);
     const aiOtp =
       extracted.otp &&

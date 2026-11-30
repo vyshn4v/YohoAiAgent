@@ -10,7 +10,11 @@ let genAiClient: GoogleGenAI | null = null;
 /**
  * Creates a ChatOpenAI model instance pointing to the active provider (Gemini, OpenRouter, etc.).
  */
-export function createModelInstance(modelName: string, temperature = 0): ChatOpenAI {
+export function createModelInstance(
+  modelName: string,
+  temperature = 0,
+  maxTokens = 1024
+): ChatOpenAI {
   const isGemini = config.llm.provider === 'gemini';
   const apiKey = isGemini ? config.gemini.apiKey : config.llm.apiKey;
   const baseUrl = isGemini ? config.gemini.baseUrl : config.llm.baseUrl;
@@ -29,7 +33,7 @@ export function createModelInstance(modelName: string, temperature = 0): ChatOpe
         : undefined,
     },
     temperature,
-    maxTokens: 2048,
+    maxTokens,
     maxRetries: 3,
   });
 }
@@ -55,15 +59,19 @@ export function getGoogleGenAiClient(): GoogleGenAI {
 /**
  * Greeting / extraction small model (default: gemini-flash-lite-latest).
  */
-export function getGreetingSmallModel(temperature = 0.3): ChatOpenAI {
-  return createModelInstance(config.models?.greeting || 'gemini-flash-lite-latest', temperature);
+export function getGreetingSmallModel(temperature = 0.3, maxTokens = 256): ChatOpenAI {
+  return createModelInstance(
+    config.models?.greeting || 'gemini-flash-lite-latest',
+    temperature,
+    maxTokens
+  );
 }
 
 /**
  * Knowledge synthesis big model (default: gemini-3.5-flash-lite).
  */
-export function getKnowledgeBigModel(temperature = 0.2): ChatOpenAI {
-  return createModelInstance(config.models?.big || 'gemini-3.5-flash-lite', temperature);
+export function getKnowledgeBigModel(temperature = 0.2, maxTokens = 512): ChatOpenAI {
+  return createModelInstance(config.models?.big || 'gemini-3.5-flash-lite', temperature, maxTokens);
 }
 
 /**
