@@ -1,3 +1,4 @@
+import { createRequire } from 'module';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { AIMessage, HumanMessage } from '@langchain/core/messages';
 import { redisClient, redisKey } from '../src/services/redisClient.js';
@@ -530,6 +531,36 @@ describe('SOLID Module Unit Tests', () => {
       const otpMail = buildOtpEmail({ name: "Bob\r\nSubject: Hijacked", otp: '123456' });
       expect(otpMail.subject).not.toMatch(/[\r\n]/);
       expect(otpMail.text).not.toContain('\r');
+    });
+  });
+
+  describe('PM2 ecosystem.config.cjs', () => {
+    it('configures separate yoho-api and yoho-workers production apps', () => {
+      const require = createRequire(import.meta.url);
+      const ecosystem = require('../ecosystem.config.cjs');
+      const apps = ecosystem.apps as Array<Record<string, any>>;
+
+      expect(apps).toHaveLength(2);
+
+      const apiApp = apps.find((app) => app.name === 'yoho-api');
+      const workerApp = apps.find((app) => app.name === 'yoho-workers');
+
+      expect(apiApp?.script).toBe('./dist/server.js');
+      expect(apiApp?.env_production).toMatchObject({
+        NODE_ENV: 'production',
+        ENV_FILE: '.env.production',
+        DISABLE_WORKER: 'true',
+      });
+      expect(apiApp?.env).toEqual(apiApp?.env_production);
+
+      expect(workerApp?.script).toBe('./dist/workers/index.js');
+      expect(workerApp?.exec_mode).toBe('fork');
+      expect(workerApp?.env_production).toMatchObject({
+        NODE_ENV: 'production',
+        ENV_FILE: '.env.production',
+      });
+      expect(workerApp?.env_production?.DISABLE_WORKER).toBeUndefined();
+      expect(workerApp?.env).toEqual(workerApp?.env_production);
     });
   });
 });
