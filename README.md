@@ -138,16 +138,24 @@ Place a resume PDF at `data/resume.pdf` (or set `RESUME_PDF_PATH`) and index chu
 npm run ingest:pdf
 ```
 
-### 4. Running the Development Server
+### 4. Running in Development vs Production
 ```bash
-# Starts Express server with hot-reload (also initializes BullMQ worker in dev mode)
+# Development server with hot-reload (loads .env)
 npm run dev
+
+# Production (copy .env.production.example -> .env.production first)
+npm run build
+npm run ingest:prod   # index resume chunks into production pgvector DB
+npm run start:prod    # starts Express server with NODE_ENV=production & .env.production
 ```
 
-### 5. Running the Background Email Worker (Production)
+### 5. Running Background Workers (`email-queue` + `enquiry-queue`)
 ```bash
-# Runs the standalone BullMQ consumer worker
+# Development standalone workers (uses .env)
 npm run worker
+
+# Production standalone workers (uses NODE_ENV=production & .env.production)
+npm run worker:prod
 ```
 
 ### 6. Interactive Terminal Chat

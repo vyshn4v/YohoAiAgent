@@ -30,8 +30,10 @@ export async function stopAllWorkers(workers: ActiveWorkers | null): Promise<voi
   ]);
 }
 
-const invokedPath = process.argv[1] || '';
-if (invokedPath.endsWith('workers\\index.ts') || invokedPath.endsWith('workers/index.ts') || invokedPath.endsWith('workers\\index.js') || invokedPath.endsWith('workers/index.js')) {
+/**
+ * Starts standalone BullMQ email & enquiry workers and registers graceful shutdown hooks.
+ */
+export function runStandaloneWorkers(): ActiveWorkers {
   console.log('[Workers] Starting standalone BullMQ email & enquiry workers...');
   const workers = startAllWorkers();
 
@@ -45,4 +47,10 @@ if (invokedPath.endsWith('workers\\index.ts') || invokedPath.endsWith('workers/i
 
   process.once('SIGINT', shutdown);
   process.once('SIGTERM', shutdown);
+  return workers;
+}
+
+const invokedPath = process.argv[1] || '';
+if (invokedPath.endsWith('workers\\index.ts') || invokedPath.endsWith('workers/index.ts') || invokedPath.endsWith('workers\\index.js') || invokedPath.endsWith('workers/index.js')) {
+  runStandaloneWorkers();
 }

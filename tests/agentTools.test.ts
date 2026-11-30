@@ -1,3 +1,6 @@
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import {
   clearPendingBookingClaims,
@@ -12,7 +15,7 @@ import * as enquiryService from '../src/services/enquiryService.js';
 import { getPgPool, closePgPool } from '../src/services/pgVectorService.js';
 import { processEnquiryJob } from '../src/workers/enquiryWorker.js';
 import { processEmailJob } from '../src/workers/emailWorker.js';
-import { resolveOtpSecret } from '../src/config/index.js';
+import { loadEnvironmentConfig, resolveOtpSecret } from '../src/config/index.js';
 import { redisClient } from '../src/services/redisClient.js';
 
 function createToolRedisMock() {
@@ -833,6 +836,31 @@ describe('Agent Tools', () => {
 
       const prodSecret = 'a_real_random_32_byte_secret_for_prod';
       expect(resolveOtpSecret({ NODE_ENV: 'production', OTP_SECRET: prodSecret })).toBe(prodSecret);
+    });
+
+    it('loads .env.production exclusively in production mode without reading dev .env', () => {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aiagent-env-'));
+      fs.writeFileSync(path.join(tmpDir, '.env'), 'PORT=3000\nDEV_ONLY_FLAG=should_not_load\n');
+      fs.writeFileSync(
+        path.join(tmpDir, '.env.production'),
+        'PORT=8080\nCORS_ORIGIN=https://prod.example.com\n'
+      );
+      vi.spyOn(process, 'cwd').mockReturnValue(tmpDir);
+
+      try {
+        const prodEnv: Record<string, string | undefined> = {
+          NODE_ENV: 'production',
+          ENV_FILE: '.env.production',
+        };
+        const loadedFile = loadEnvironmentConfig(prodEnv);
+        expect(loadedFile).toBe('.env.production');
+        expect(prodEnv.NODE_ENV).toBe('production');
+        expect(prodEnv.PORT).toBe('8080');
+        expect(prodEnv.CORS_ORIGIN).toBe('https://prod.example.com');
+        expect(prodEnv.DEV_ONLY_FLAG).toBeUndefined();
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
     });
   });
 });

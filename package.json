@@ -7,12 +7,15 @@
   "scripts": {
     "build": "tsc",
     "start": "node dist/server.js",
+    "start:prod": "node --input-type=module -e \"process.env.NODE_ENV='production'; process.env.ENV_FILE='.env.production'; await import('./dist/server.js');\"",
     "dev": "tsx watch src/server.ts",
     "worker": "tsx src/workers/index.ts",
+    "worker:prod": "node --input-type=module -e \"process.env.NODE_ENV='production'; process.env.ENV_FILE='.env.production'; const { runStandaloneWorkers } = await import('./dist/workers/index.js'); runStandaloneWorkers();\"",
     "worker:email": "tsx src/workers/emailWorker.ts",
     "worker:enquiry": "tsx src/workers/enquiryWorker.ts",
     "test:chat": "tsx src/scripts/cliChat.ts",
     "ingest:pdf": "tsx src/scripts/ingestResumePdf.ts",
+    "ingest:prod": "node --input-type=module -e \"process.env.NODE_ENV='production'; process.env.ENV_FILE='.env.production'; const { ingestResumePdf } = await import('./dist/scripts/ingestResumePdf.js'); const { closePgPool } = await import('./dist/services/pgVectorService.js'); const res = await ingestResumePdf(); await closePgPool(); if (!res.success) process.exitCode = 1;\"",
     "test": "vitest run --no-file-parallelism",
     "test:integration": "vitest run tests/otpService.test.ts"
   },

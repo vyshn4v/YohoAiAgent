@@ -1,14 +1,40 @@
 import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
 import dotenv from 'dotenv';
 
-const existingNodeEnv = process.env.NODE_ENV;
-// Load environment variables from .env file
-dotenv.config();
+/**
+ * Loads environment variables from ENV_FILE (when provided), `.env.production` in production,
+ * or `.env` in development/test, without letting dev `.env` leak into production runs.
+ */
+export function loadEnvironmentConfig(
+  env: Record<string, string | undefined> = process.env
+): string {
+  const existingNodeEnv = env.NODE_ENV;
+  const explicitEnvFile = (env.ENV_FILE || '').trim();
+  const targetFile = explicitEnvFile || (existingNodeEnv === 'production' ? '.env.production' : '.env');
+  const resolvedPath = path.resolve(process.cwd(), targetFile);
 
-// Preserve NODE_ENV if it was already set (e.g., 'test' by Vitest)
-if (existingNodeEnv) {
-  process.env.NODE_ENV = existingNodeEnv;
+  if (fs.existsSync(resolvedPath)) {
+    dotenv.config({
+      path: resolvedPath,
+      processEnv: env as Record<string, string>,
+    });
+  } else if (explicitEnvFile && existingNodeEnv !== 'test') {
+    console.warn(
+      `[Config] Env file '${explicitEnvFile}' not found; relying on process environment variables.`
+    );
+  }
+
+  // Preserve NODE_ENV if it was already set (e.g., 'test' by Vitest or 'production' by start:prod)
+  if (existingNodeEnv) {
+    env.NODE_ENV = existingNodeEnv;
+  }
+
+  return targetFile;
 }
+
+loadEnvironmentConfig(process.env);
 
 /**
  * Normalizes LANGSMITH_* and LANGCHAIN_* environment variables so LangChain/LangGraph

@@ -211,9 +211,13 @@ async function runIngestResumePdf(customPath?: string): Promise<{ success: boole
 // Execute script directly if called from CLI
 if (process.argv[1] && process.argv[1].endsWith('ingestResumePdf.ts')) {
   ingestResumePdf()
-    .then(() => closePgPool())
-    .catch((err) => {
+    .then(async (res) => {
+      if (!res.success) process.exitCode = 1;
+      await closePgPool();
+    })
+    .catch(async (err) => {
       console.error(err);
-      closePgPool();
+      process.exitCode = 1;
+      await closePgPool();
     });
 }
