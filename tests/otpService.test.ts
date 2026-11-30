@@ -14,7 +14,7 @@ import {
   storeHashedOtp,
   verifyEnteredOtp,
 } from '../src/services/otpService.js';
-import { redisClient } from '../src/services/redisClient.js';
+import { redisClient, redisKey } from '../src/services/redisClient.js';
 
 describe('OTP Service', () => {
   const testEmail = 'client@example.com';
@@ -191,9 +191,9 @@ describe('OTP Service', () => {
     const otp = '987654';
     const hash = await storeHashedOtp(testEmail, otp);
 
-    expect(redisStore.has(`otp:${testEmail}`)).toBe(true);
-    expect(redisStore.get(`otp:${testEmail}`)).toBe(hash);
-    expect(redisStore.get(`otp:${testEmail}`)).not.toBe(otp);
+    expect(redisStore.has(redisKey(`otp:${testEmail}`))).toBe(true);
+    expect(redisStore.get(redisKey(`otp:${testEmail}`))).toBe(hash);
+    expect(redisStore.get(redisKey(`otp:${testEmail}`))).not.toBe(otp);
   });
 
   it('should successfully verify correct OTP and mark email as verified', async () => {
@@ -205,7 +205,7 @@ describe('OTP Service', () => {
     expect(result.message).toContain('successfully verified');
 
     // OTP keys should be cleaned up
-    expect(redisStore.has(`otp:${testEmail}`)).toBe(false);
+    expect(redisStore.has(redisKey(`otp:${testEmail}`))).toBe(false);
 
     // Email should be marked as verified
     const isVerified = await isEmailVerified(testEmail);
@@ -250,7 +250,7 @@ describe('OTP Service', () => {
     const failures = results.filter((r) => !r.success);
     expect(successes).toHaveLength(1);
     expect(failures).toHaveLength(4);
-    expect(redisStore.has(`otp:${testEmail}`)).toBe(false);
+    expect(redisStore.has(redisKey(`otp:${testEmail}`))).toBe(false);
     expect(await isEmailVerified(testEmail)).toBe(true);
   });
 
@@ -283,7 +283,7 @@ describe('OTP Service', () => {
     releaseValidConsume();
     const res = await inFlightValid;
     expect(res.success).toBe(false);
-    expect(redisStore.has(`otp:${testEmail}`)).toBe(false);
+    expect(redisStore.has(redisKey(`otp:${testEmail}`))).toBe(false);
   });
 
   it('should invalidate OTP after 5 failed attempts even under parallel verification requests', async () => {
@@ -309,7 +309,7 @@ describe('OTP Service', () => {
     expect(invalidCodeResponses).toHaveLength(4);
     expect(invalidated.length).toBeGreaterThanOrEqual(1);
     expect(postInvalidationRejections.length).toBeGreaterThanOrEqual(4);
-    expect(redisStore.has(`otp:${testEmail}`)).toBe(false);
+    expect(redisStore.has(redisKey(`otp:${testEmail}`))).toBe(false);
 
     const lateValidAttempt = await verifyEnteredOtp(testEmail, otp);
     expect(lateValidAttempt.success).toBe(false);
@@ -390,15 +390,15 @@ describe('OTP Service', () => {
     const hashA2 = await storeHashedOtp(testEmail, '222222');
     const hashB = hashOtp(testEmail, '333333');
     vi.spyOn(redisClient, 'get').mockImplementationOnce(async (key: any) =>
-      String(key).startsWith('otp:') ? hashA2 : null
+      String(key).startsWith(redisKey('otp:')) ? hashA2 : null
     );
     // Simulate Redis holding undispatched hashB when MARK_OTP_DISPATCHED_LUA runs
-    redisStore.set(`otp:${testEmail}`, hashB);
+    redisStore.set(redisKey(`otp:${testEmail}`), hashB);
     expect(await hasDispatchedOtp(testEmail)).toBe(false);
 
     // Once hashB itself is marked dispatched, re-read detects it as active & dispatched
     vi.spyOn(redisClient, 'get').mockImplementationOnce(async (key: any) =>
-      String(key).startsWith('otp:') ? hashA2 : null
+      String(key).startsWith(redisKey('otp:')) ? hashA2 : null
     );
     await markOtpDispatched(testEmail, hashB);
     expect(await hasDispatchedOtp(testEmail)).toBe(true);
@@ -434,12 +434,12 @@ describe('OTP Service', () => {
         enableReadyCheck: false,
       });
       const uniqueEmail = `redis-lua-${Date.now()}@example.com`;
-      const otpKey = `otp:${uniqueEmail}`;
-      const attemptsKey = `otp_attempts:${uniqueEmail}`;
-      const verifiedKey = `verified_email:${uniqueEmail}`;
-      const dispatchedKey = `otp_dispatched:${uniqueEmail}`;
-      const recentlyVerifiedKey = `otp_recent:${uniqueEmail}`;
-      const verifiedGenKey = `verified_gen:${uniqueEmail}`;
+      const otpKey = redisKey(`otp:${uniqueEmail}`);
+      const attemptsKey = redisKey(`otp_attempts:${uniqueEmail}`);
+      const verifiedKey = redisKey(`verified_email:${uniqueEmail}`);
+      const dispatchedKey = redisKey(`otp_dispatched:${uniqueEmail}`);
+      const recentlyVerifiedKey = redisKey(`otp_recent:${uniqueEmail}`);
+      const verifiedGenKey = redisKey(`verified_gen:${uniqueEmail}`);
       const hashed = hashOtp(uniqueEmail, '654321');
       const grantId = 'grant-lua-test';
 

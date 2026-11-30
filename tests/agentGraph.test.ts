@@ -7,7 +7,7 @@ import * as otpService from '../src/services/otpService.js';
 import * as emailQueue from '../src/queues/emailQueue.js';
 import * as enquiryQueue from '../src/queues/enquiryQueue.js';
 import * as pgVectorService from '../src/services/pgVectorService.js';
-import { redisClient } from '../src/services/redisClient.js';
+import { redisClient, redisKey } from '../src/services/redisClient.js';
 import { clearPendingBookingClaims } from '../src/tools/index.js';
 
 describe('LangGraph Agent Multi-Node Orchestration', () => {
@@ -156,8 +156,8 @@ describe('LangGraph Agent Multi-Node Orchestration', () => {
     } as any);
 
     const store = new Map<string, string>([
-      ['verified_email:client@example.com', 'true'],
-      ['verified_gen:client@example.com', 'grant-graph-1'],
+      [redisKey('verified_email:client@example.com'), 'true'],
+      [redisKey('verified_gen:client@example.com'), 'grant-graph-1'],
     ]);
     vi.spyOn(redisClient, 'get').mockImplementation(async (k: any) => store.get(String(k)) ?? null);
     vi.spyOn(redisClient, 'set').mockImplementation(async (k: any, v: any) => {

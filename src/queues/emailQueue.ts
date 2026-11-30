@@ -1,7 +1,7 @@
 import crypto from 'crypto';
 import { Queue } from 'bullmq';
 import { config } from '../config/index.js';
-import { createRedisConnection, redisClient } from '../services/redisClient.js';
+import { createRedisConnection, REDIS_KEY_PREFIX, redisClient, redisKey } from '../services/redisClient.js';
 
 const LEAD_RECEIPT_TTL_SECONDS = 86400 * 30; // Match 30-day enquiry TTL without storing PII in receipt
 const LEAD_JOB_RETENTION_SECONDS = 3600; // Retain BullMQ job briefly while durable receipt covers 30d window
@@ -68,6 +68,7 @@ redisConnection.on('error', (err: any) => {
 
 export const emailQueue = new Queue<EmailJobData>('email-queue', {
   connection: redisConnection,
+  prefix: REDIS_KEY_PREFIX,
   defaultJobOptions: {
     attempts: 3,
     backoff: {
@@ -111,7 +112,7 @@ export async function enqueueOtpEmail(
 }
 
 function leadNotificationReceiptKey(enquiryId: string): string {
-  return `lead_notified-${enquiryId}`;
+  return redisKey(`lead_notified-${enquiryId}`);
 }
 
 /**

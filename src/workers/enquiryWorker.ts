@@ -1,5 +1,5 @@
 import { Worker, Job } from 'bullmq';
-import { createRedisConnection } from '../services/redisClient.js';
+import { createRedisConnection, REDIS_KEY_PREFIX } from '../services/redisClient.js';
 import { EnquiryJobData } from '../queues/enquiryQueue.js';
 import { saveEnquiry } from '../services/enquiryService.js';
 import { enqueueLeadNotification } from '../queues/emailQueue.js';
@@ -40,6 +40,7 @@ export function startEnquiryWorker(): Worker<EnquiryJobData> {
     },
     {
       connection: redisConnection,
+      prefix: REDIS_KEY_PREFIX,
       concurrency: 5,
     }
   );

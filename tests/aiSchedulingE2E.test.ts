@@ -6,7 +6,7 @@ import { getGoogleGenAiClient } from '../src/agent/nodes.js';
 import * as otpService from '../src/services/otpService.js';
 import * as emailQueue from '../src/queues/emailQueue.js';
 import * as enquiryQueue from '../src/queues/enquiryQueue.js';
-import { redisClient } from '../src/services/redisClient.js';
+import { redisClient, redisKey } from '../src/services/redisClient.js';
 import { clearPendingBookingClaims } from '../src/tools/index.js';
 
 describe('End-to-End AI Multi-Turn Scheduling', () => {
@@ -102,15 +102,15 @@ describe('End-to-End AI Multi-Turn Scheduling', () => {
       if (email.toLowerCase().trim() === 'vyshnavpcnaravoor@gmail.com' && otp.trim() === '654321') {
         emailVerified = true;
         verificationGrant = 'grant-e2e-654321';
-        store.set('verified_email:vyshnavpcnaravoor@gmail.com', 'true');
-        store.set('verified_gen:vyshnavpcnaravoor@gmail.com', verificationGrant);
+        store.set(redisKey('verified_email:vyshnavpcnaravoor@gmail.com'), 'true');
+        store.set(redisKey('verified_gen:vyshnavpcnaravoor@gmail.com'), verificationGrant);
         return { success: true, message: 'Email successfully verified!' };
       }
       return { success: false, message: 'Invalid code.' };
     });
     vi.spyOn(otpService, 'consumeVerifiedEmail').mockImplementation(async () => {
       emailVerified = false;
-      store.delete('verified_email:vyshnavpcnaravoor@gmail.com');
+      store.delete(redisKey('verified_email:vyshnavpcnaravoor@gmail.com'));
       return true;
     });
 

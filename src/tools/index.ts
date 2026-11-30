@@ -16,7 +16,7 @@ import {
 } from '../services/otpService.js';
 import { enqueueOtpEmail } from '../queues/emailQueue.js';
 import { enqueueEnquiry } from '../queues/enquiryQueue.js';
-import { consumeRedisRateLimit, redisClient } from '../services/redisClient.js';
+import { consumeRedisRateLimit, redisClient, redisKey } from '../services/redisClient.js';
 import { createNodeLogger } from '../utils/nodeLogger.js';
 
 const ENQUIRY_TTL_SECONDS = 86400 * 30; // 30 days
@@ -68,15 +68,15 @@ const SAVE_BOOKING_CLAIM_LUA = `
 
 
 function bookingClaimMetaKey(normalizedEmail: string, grantId: string): string {
-  return `booking_claim_meta:${normalizedEmail}:${grantId}`;
+  return redisKey(`booking_claim_meta:${normalizedEmail}:${grantId}`);
 }
 
 function bookingClaimJsonKey(normalizedEmail: string, grantId: string): string {
-  return `booking_claim:${normalizedEmail}:${grantId}`;
+  return redisKey(`booking_claim:${normalizedEmail}:${grantId}`);
 }
 
 function bookingRetryKey(normalizedEmail: string, fpHash: string): string {
-  return `booking_retry:${normalizedEmail}:${fpHash}`;
+  return redisKey(`booking_retry:${normalizedEmail}:${fpHash}`);
 }
 
 function hashFingerprint(fingerprint: string): string {

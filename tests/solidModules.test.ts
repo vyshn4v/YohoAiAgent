@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { AIMessage, HumanMessage } from '@langchain/core/messages';
-import { redisClient } from '../src/services/redisClient.js';
+import { redisClient, redisKey } from '../src/services/redisClient.js';
 import {
   buildDecisionInput,
   extractConversationalReply,
@@ -178,7 +178,7 @@ describe('SOLID Module Unit Tests', () => {
         true
       );
 
-      expect(setSpy).toHaveBeenCalledWith('session:sess-1', expect.any(String), 'EX', 86400);
+      expect(setSpy).toHaveBeenCalledWith(redisKey('session:sess-1'), expect.any(String), 'EX', 86400);
 
       const loaded = await getConversationSession('sess-1');
       expect(loaded.messages).toHaveLength(2);
@@ -238,7 +238,7 @@ describe('SOLID Module Unit Tests', () => {
 
       expect(order).toEqual(['t1-start', 't1-end', 't2-start', 't2-end']);
       expect(mock.evalSpy).toHaveBeenCalled();
-      expect(mock.readKey('session_lock:conv-lock')).toBeNull();
+      expect(mock.readKey(redisKey('session_lock:conv-lock'))).toBeNull();
     });
 
     it('renews long-running lock leases so a slow valid turn can still save normally', async () => {
@@ -320,9 +320,9 @@ describe('SOLID Module Unit Tests', () => {
         const replicaBFence = await redisClient.eval(
           "if redis.call('set', KEYS[1], ARGV[1], 'PX', tonumber(ARGV[2]), 'NX') then local nextFence = redis.call('incr', KEYS[2]) local savedFence = tonumber(redis.call('get', KEYS[3]) or '0') if nextFence <= savedFence then nextFence = savedFence + 1 redis.call('set', KEYS[2], tostring(nextFence)) end return nextFence end return nil",
           3,
-          'session_lock:conv-stale',
-          'session_meta:global_fence',
-          'session_saved_fence:conv-stale',
+          redisKey('session_lock:conv-stale'),
+          redisKey('session_meta:global_fence'),
+          redisKey('session_saved_fence:conv-stale'),
           replicaBToken,
           '1000'
         );
@@ -331,9 +331,9 @@ describe('SOLID Module Unit Tests', () => {
         const replicaBCommit = await redisClient.eval(
           "if redis.call('get', KEYS[2]) ~= ARGV[3] then return -1 end local incomingFence = tonumber(ARGV[4]) local savedFence = tonumber(redis.call('get', KEYS[3]) or '0') if savedFence > incomingFence then return -2 end redis.call('set', KEYS[3], tostring(incomingFence), 'EX', tonumber(ARGV[2])) redis.call('set', KEYS[1], ARGV[1], 'EX', tonumber(ARGV[2])) return 1",
           3,
-          'session:conv-stale',
-          'session_lock:conv-stale',
-          'session_saved_fence:conv-stale',
+          redisKey('session:conv-stale'),
+          redisKey('session_lock:conv-stale'),
+          redisKey('session_saved_fence:conv-stale'),
           JSON.stringify({
             messages: [{ role: 'human', content: 'newer-turn' }],
             leadInfo: { name: 'New' },
@@ -349,7 +349,7 @@ describe('SOLID Module Unit Tests', () => {
         await redisClient.eval(
           "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end",
           1,
-          'session_lock:conv-stale',
+          redisKey('session_lock:conv-stale'),
           replicaBToken
         );
 
@@ -362,7 +362,7 @@ describe('SOLID Module Unit Tests', () => {
         expect(finalSession.leadInfo.name).toBe('New');
         expect(finalSession.messages).toHaveLength(1);
         expect(finalSession.messages[0].content).toBe('newer-turn');
-        expect(mock.readKey('session_lock:conv-stale')).toBeNull();
+        expect(mock.readKey(redisKey('session_lock:conv-stale'))).toBeNull();
 
         // Confirm Redis failure propagates instead of falling back to any stale local copy
         vi.spyOn(console, 'warn').mockImplementation(() => {});
@@ -400,8 +400,8 @@ describe('SOLID Module Unit Tests', () => {
           isVerified: true,
           updatedAt: Date.now() + 10,
         });
-        mock.store.set('session:conv-stale-fence', newerPayload);
-        mock.store.set('session_saved_fence:conv-stale-fence', '99');
+        mock.store.set(redisKey('session:conv-stale-fence'), newerPayload);
+        mock.store.set(redisKey('session_saved_fence:conv-stale-fence'), '99');
 
         releaseFenceSave();
         await expect(lowerFenceTurn).rejects.toThrow('monotonic fencing token');

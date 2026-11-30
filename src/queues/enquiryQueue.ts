@@ -1,5 +1,5 @@
 import { Queue } from 'bullmq';
-import { createRedisConnection } from '../services/redisClient.js';
+import { createRedisConnection, REDIS_KEY_PREFIX } from '../services/redisClient.js';
 
 export interface EnquiryJobData {
   enquiryId: string;
@@ -19,6 +19,7 @@ redisConnection.on('error', (err: any) => {
 
 export const enquiryQueue = new Queue<EnquiryJobData>('enquiry-queue', {
   connection: redisConnection,
+  prefix: REDIS_KEY_PREFIX,
   defaultJobOptions: {
     attempts: 3,
     backoff: { type: 'exponential', delay: 2000 },

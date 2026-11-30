@@ -16,7 +16,7 @@ import { getPgPool, closePgPool } from '../src/services/pgVectorService.js';
 import { processEnquiryJob } from '../src/workers/enquiryWorker.js';
 import { processEmailJob } from '../src/workers/emailWorker.js';
 import { loadEnvironmentConfig, resolveOtpSecret } from '../src/config/index.js';
-import { redisClient } from '../src/services/redisClient.js';
+import { REDIS_KEY_PREFIX, redisClient, redisKey } from '../src/services/redisClient.js';
 
 function createToolRedisMock() {
   const store = new Map<string, string>();
@@ -128,8 +128,8 @@ function seedVerifiedGrant(
   grantId = `grant-${email}`
 ): string {
   const normalized = email.toLowerCase().trim();
-  mock.store.set(`verified_email:${normalized}`, 'true');
-  mock.store.set(`verified_gen:${normalized}`, grantId);
+  mock.store.set(redisKey(`verified_email:${normalized}`), 'true');
+  mock.store.set(redisKey(`verified_gen:${normalized}`), grantId);
   return grantId;
 }
 
@@ -166,7 +166,7 @@ describe('Agent Tools', () => {
       const email = 'marker-fail@domain.com';
       vi.spyOn(otpService, 'storeHashedOtp').mockImplementation(async (_e, otp) => {
         const h = `hash:${otp}`;
-        mock.store.set(`otp:${email}`, h);
+        mock.store.set(redisKey(`otp:${email}`), h);
         return h;
       });
       const enqueueSpy = vi.spyOn(emailQueue, 'enqueueOtpEmail').mockResolvedValue('job-ok' as any);
@@ -364,7 +364,7 @@ describe('Agent Tools', () => {
       expect(Array.from(mock.store.keys()).some((k) => k.startsWith('enquiry:'))).toBe(false);
       expect(mock.store.has('enquiries:list')).toBe(false);
       expect(consumeSpy).toHaveBeenCalledWith('john@example.com', grantId);
-      const claimTtl = mock.ttls.get(`booking_claim:john@example.com:${grantId}`);
+      const claimTtl = mock.ttls.get(redisKey(`booking_claim:john@example.com:${grantId}`));
       expect(Number.isInteger(claimTtl)).toBe(true);
       expect(claimTtl).toBeGreaterThan(0);
       expect(claimTtl).toBeLessThanOrEqual(86400 * 30);
@@ -587,8 +587,8 @@ describe('Agent Tools', () => {
       const retryBooking1 = JSON.parse(await scheduleEnquiryTool.invoke(booking1Args));
       expect(retryBooking1.status).toBe('confirmed');
       expect(retryBooking1.enquiryId).toBe(firstAttempt.enquiryId);
-      expect(mock.store.get(`verified_email:${email}`)).toBe('true');
-      expect(mock.store.get(`verified_gen:${email}`)).toBe('grant-3');
+      expect(mock.store.get(redisKey(`verified_email:${email}`))).toBe('true');
+      expect(mock.store.get(redisKey(`verified_gen:${email}`))).toBe('grant-3');
       expect(enqueueSpy).toHaveBeenCalledTimes(3);
     });
 
@@ -598,11 +598,11 @@ describe('Agent Tools', () => {
       const expiredClaimRes = (await redisClient.eval(
         "local claimMeta = redis.call('get', KEYS[3]) if claimMeta then return {'EXISTING'} end if redis.call('get', KEYS[1]) ~= 'true' then return {'UNVERIFIED', ''} end return {'CLAIMED'}",
         5,
-        `verified_email:${email}`,
-        `verified_gen:${email}`,
-        `booking_claim_meta:${email}:grant-other`,
-        `booking_claim:${email}:grant-other`,
-        `booking_retry:${email}:fp-other`,
+        redisKey(`verified_email:${email}`),
+        redisKey(`verified_gen:${email}`),
+        redisKey(`booking_claim_meta:${email}:grant-other`),
+        redisKey(`booking_claim:${email}:grant-other`),
+        redisKey(`booking_retry:${email}:fp-other`),
         'grant-other',
         'meta',
         'json',
@@ -747,7 +747,10 @@ describe('Agent Tools', () => {
 
       // First attempt rejects -> no durable receipt stored, so retry proceeds
       await expect(emailQueue.enqueueLeadNotification(lead)).rejects.toThrow('BullMQ temporary error');
-      expect(mock.store.has('lead_notified-enq-123')).toBe(false);
+      expect(mock.store.has(redisKey('lead_notified-enq-123'))).toBe(false);
+      expect(REDIS_KEY_PREFIX).toBe('PORTFOLIO_AGENT');
+      expect(emailQueue.emailQueue.opts.prefix).toBe('PORTFOLIO_AGENT');
+      expect(enquiryQueue.enquiryQueue.opts.prefix).toBe('PORTFOLIO_AGENT');
 
       // Second attempt succeeds with BullMQ-safe jobId (no `:`) and records durable receipt
       const firstId = await emailQueue.enqueueLeadNotification(lead);

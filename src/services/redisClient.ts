@@ -43,6 +43,16 @@ redisClient.on('connect', () => {
   console.log('[Redis] Connected successfully.');
 });
 
+export const REDIS_KEY_PREFIX = 'PORTFOLIO_AGENT';
+
+/**
+ * Namespaces an application Redis key under the shared PORTFOLIO_AGENT prefix.
+ */
+export function redisKey(key: string): string {
+  const prefix = `${REDIS_KEY_PREFIX}:`;
+  return key.startsWith(prefix) ? key : `${prefix}${key}`;
+}
+
 const RATE_LIMIT_LUA = `
   local count = redis.call('incr', KEYS[1])
   if count == 1 then
@@ -62,6 +72,6 @@ export async function consumeRedisRateLimit(
   if (redisClient.status === 'end') {
     throw new Error('Redis client is closed.');
   }
-  const count = Number(await redisClient.eval(RATE_LIMIT_LUA, 1, key, String(windowMs)));
+  const count = Number(await redisClient.eval(RATE_LIMIT_LUA, 1, redisKey(key), String(windowMs)));
   return count <= maxRequests;
 }

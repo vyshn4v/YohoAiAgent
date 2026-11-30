@@ -1,7 +1,7 @@
 import crypto from 'crypto';
 import { config } from '../config/index.js';
 import { emailQueue, otpJobIdFromHash } from '../queues/emailQueue.js';
-import { redisClient } from './redisClient.js';
+import { redisClient, redisKey } from './redisClient.js';
 
 const OTP_TTL_SECONDS = 300; // 5 minutes
 const VERIFIED_TTL_SECONDS = 3600; // 1 hour
@@ -108,12 +108,12 @@ export function otpRedisKeys(email: string) {
   const normalizedEmail = email.toLowerCase().trim();
   return {
     normalizedEmail,
-    otpKey: `otp:${normalizedEmail}`,
-    attemptsKey: `otp_attempts:${normalizedEmail}`,
-    verifiedKey: `verified_email:${normalizedEmail}`,
-    dispatchedKey: `otp_dispatched:${normalizedEmail}`,
-    recentlyVerifiedKey: `otp_recent:${normalizedEmail}`,
-    verifiedGenKey: `verified_gen:${normalizedEmail}`,
+    otpKey: redisKey(`otp:${normalizedEmail}`),
+    attemptsKey: redisKey(`otp_attempts:${normalizedEmail}`),
+    verifiedKey: redisKey(`verified_email:${normalizedEmail}`),
+    dispatchedKey: redisKey(`otp_dispatched:${normalizedEmail}`),
+    recentlyVerifiedKey: redisKey(`otp_recent:${normalizedEmail}`),
+    verifiedGenKey: redisKey(`verified_gen:${normalizedEmail}`),
   };
 }
 

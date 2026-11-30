@@ -3,14 +3,14 @@ import crypto from 'crypto';
 import { AIMessage, BaseMessage, HumanMessage } from '@langchain/core/messages';
 import type { LeadInfo } from '../agent/state.js';
 import { contentToString } from '../agent/utils/messageUtils.js';
-import { redisClient } from '../services/redisClient.js';
+import { redisClient, redisKey } from '../services/redisClient.js';
 import { createNodeLogger, formatErrorDetails } from '../utils/nodeLogger.js';
 
 export const LOCK_TTL_MS = 60_000;
 const LOCK_WAIT_TIMEOUT_MS = 30_000;
 const LOCK_RETRY_DELAY_MS = 50;
 
-const GLOBAL_FENCE_KEY = 'session_meta:global_fence';
+const GLOBAL_FENCE_KEY = redisKey('session_meta:global_fence');
 
 const ACQUIRE_LOCK_LUA = `
   if redis.call('set', KEYS[1], ARGV[1], 'PX', tonumber(ARGV[2]), 'NX') then
@@ -94,15 +94,15 @@ interface StoredSessionPayload {
 const SESSION_TTL_SECONDS = 24 * 60 * 60; // 24 hours
 
 function sessionRedisKey(conversationId: string): string {
-  return `session:${conversationId}`;
+  return redisKey(`session:${conversationId}`);
 }
 
 function sessionLockKey(conversationId: string): string {
-  return `session_lock:${conversationId}`;
+  return redisKey(`session_lock:${conversationId}`);
 }
 
 function sessionSavedFenceKey(conversationId: string): string {
-  return `session_saved_fence:${conversationId}`;
+  return redisKey(`session_saved_fence:${conversationId}`);
 }
 
 function createEmptySession(): SessionData {

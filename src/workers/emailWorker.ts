@@ -1,7 +1,7 @@
 import { Worker, Job } from 'bullmq';
 import nodemailer, { type Transporter } from 'nodemailer';
 import { config } from '../config/index.js';
-import { createRedisConnection } from '../services/redisClient.js';
+import { createRedisConnection, REDIS_KEY_PREFIX } from '../services/redisClient.js';
 import { hashOtp, markOtpDispatched } from '../services/otpService.js';
 import { decryptOtpPayload, EmailJobData } from '../queues/emailQueue.js';
 import { buildLeadNotificationEmail, buildOtpEmail } from './emailTemplates.js';
@@ -111,6 +111,7 @@ export function startEmailWorker(): Worker<EmailJobData> {
     },
     {
       connection,
+      prefix: REDIS_KEY_PREFIX,
       concurrency: 5,
     }
   );
