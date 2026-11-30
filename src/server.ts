@@ -1,6 +1,6 @@
 import express from 'express';
 import cors from 'cors';
-import { config } from './config/index.js';
+import { config, isWorkerDisabled } from './config/index.js';
 import { corsOptions } from './http/corsConfig.js';
 import { createChatRouter } from './http/routes/chatRoutes.js';
 import { createSystemRouter } from './http/routes/systemRoutes.js';
@@ -26,7 +26,7 @@ if (process.env.NODE_ENV !== 'test') {
   void initEnquiryTable();
 }
 
-if (process.env.NODE_ENV !== 'test' && !process.env.DISABLE_WORKER) {
+if (process.env.NODE_ENV !== 'test' && !isWorkerDisabled()) {
   try {
     workers = startAllWorkers();
     console.log('[Server] Background BullMQ email & enquiry workers started.');

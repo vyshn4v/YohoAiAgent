@@ -136,6 +136,15 @@ export function resolveOtpSecret(env: Record<string, string | undefined> = proce
   return crypto.randomBytes(32).toString('hex');
 }
 
+/**
+ * Returns true only when DISABLE_WORKER is explicitly enabled ('true' or '1'),
+ * so DISABLE_WORKER=false in .env.production keeps embedded workers enabled.
+ */
+export function isWorkerDisabled(value: string | undefined = process.env.DISABLE_WORKER): boolean {
+  const normalized = (value || '').trim().toLowerCase();
+  return normalized === 'true' || normalized === '1';
+}
+
 export const config = {
   port: parseInt(process.env.PORT || '3000', 10),
   nodeEnv: process.env.NODE_ENV || 'development',

@@ -1,6 +1,7 @@
 import { createRequire } from 'module';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { AIMessage, HumanMessage } from '@langchain/core/messages';
+import { isWorkerDisabled } from '../src/config/index.js';
 import { redisClient, redisKey } from '../src/services/redisClient.js';
 import {
   buildDecisionInput,
@@ -535,32 +536,33 @@ describe('SOLID Module Unit Tests', () => {
   });
 
   describe('PM2 ecosystem.config.cjs', () => {
-    it('configures separate yoho-api and yoho-workers production apps', () => {
+    it('configures single-process yoho-api with embedded BullMQ workers', () => {
       const require = createRequire(import.meta.url);
       const ecosystem = require('../ecosystem.config.cjs');
       const apps = ecosystem.apps as Array<Record<string, any>>;
 
-      expect(apps).toHaveLength(2);
+      expect(apps).toHaveLength(1);
 
-      const apiApp = apps.find((app) => app.name === 'yoho-api');
-      const workerApp = apps.find((app) => app.name === 'yoho-workers');
-
+      const apiApp = apps[0];
+      expect(apiApp?.name).toBe('yoho-api');
       expect(apiApp?.script).toBe('./dist/server.js');
+      expect(apiApp?.exec_mode).toBe('fork');
+      expect(apiApp?.instances).toBe(1);
       expect(apiApp?.env_production).toMatchObject({
         NODE_ENV: 'production',
         ENV_FILE: '.env.production',
-        DISABLE_WORKER: 'true',
       });
+      expect(apiApp?.env_production?.DISABLE_WORKER).toBeUndefined();
       expect(apiApp?.env).toEqual(apiApp?.env_production);
+    });
 
-      expect(workerApp?.script).toBe('./dist/workers/index.js');
-      expect(workerApp?.exec_mode).toBe('fork');
-      expect(workerApp?.env_production).toMatchObject({
-        NODE_ENV: 'production',
-        ENV_FILE: '.env.production',
-      });
-      expect(workerApp?.env_production?.DISABLE_WORKER).toBeUndefined();
-      expect(workerApp?.env).toEqual(workerApp?.env_production);
+    it('treats DISABLE_WORKER=false as enabled and only disables on true/1', () => {
+      expect(isWorkerDisabled(undefined)).toBe(false);
+      expect(isWorkerDisabled('')).toBe(false);
+      expect(isWorkerDisabled('false')).toBe(false);
+      expect(isWorkerDisabled('true')).toBe(true);
+      expect(isWorkerDisabled(' TRUE ')).toBe(true);
+      expect(isWorkerDisabled('1')).toBe(true);
     });
   });
 });
