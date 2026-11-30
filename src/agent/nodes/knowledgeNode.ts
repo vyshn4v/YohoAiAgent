@@ -42,7 +42,7 @@ export async function bigModelKnowledgeNode(
     .join('\n\n');
 
   const knowledgeSystemPrompt = `You are Yoho, AI assistant for Vyshnav P C (Full-Stack & AI Engineer).
-Answer concisely in plain text (max 3-5 sentences or brief bullets, no markdown headings) using ONLY the context below. Highlight concrete skills and results; if missing, state what is known and offer a call.
+Answer clearly using ONLY the context below. Start with one brief summary sentence, then list well-structured details using "-" bullets (highlight roles, projects, concrete tech stack, and measurable outcomes; no HTML tags, tables, or wrap-up tips). If details are missing, state what is known and offer a consultation call.
 
 CONTEXT:
 ${contextText}`;

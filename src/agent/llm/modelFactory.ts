@@ -70,7 +70,7 @@ export function getGreetingSmallModel(temperature = 0.3, maxTokens = 256): ChatO
 /**
  * Knowledge synthesis big model (default: gemini-3.5-flash-lite).
  */
-export function getKnowledgeBigModel(temperature = 0.2, maxTokens = 512): ChatOpenAI {
+export function getKnowledgeBigModel(temperature = 0.2, maxTokens = 768): ChatOpenAI {
   return createModelInstance(config.models?.big || 'gemini-3.5-flash-lite', temperature, maxTokens);
 }
 

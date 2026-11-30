@@ -125,6 +125,8 @@ describe('Decision AI & 4-Tier Model Routing', () => {
       } as any);
 
       expect(llmSpy).toHaveBeenCalledTimes(1);
+      const sentMessages = llmSpy.mock.calls[0]?.[0] as any[];
+      expect(String(sentMessages?.[0]?.content || '')).toContain('using "-" bullets');
       expect(result.finalMessage).toBe('Grounded in chunk content.');
     });
   });
