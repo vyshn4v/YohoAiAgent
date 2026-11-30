@@ -51,24 +51,27 @@ export function configureLangSmithEnv(env: Record<string, string | undefined> = 
     env.LANGSMITH_AGENT_ID && env.LANGSMITH_AGENT_ENVIRONMENT
       ? `${env.LANGSMITH_AGENT_ID}-${env.LANGSMITH_AGENT_ENVIRONMENT}`
       : undefined;
-  const project =
-    env.LANGSMITH_PROJECT ||
-    env.LANGCHAIN_PROJECT ||
-    agentProject ||
-    'ai-portfolio-agent';
+  const explicitProject = env.LANGSMITH_PROJECT || env.LANGCHAIN_PROJECT;
+  const project = explicitProject || agentProject || 'ai-portfolio-agent';
   const endpoint =
     env.LANGSMITH_ENDPOINT || env.LANGCHAIN_ENDPOINT || 'https://api.smith.langchain.com';
 
   if (apiKey) {
     env.LANGCHAIN_API_KEY = env.LANGCHAIN_API_KEY || apiKey;
     env.LANGCHAIN_TRACING_V2 = env.LANGCHAIN_TRACING_V2 || tracing;
-    env.LANGCHAIN_PROJECT = env.LANGCHAIN_PROJECT || project;
     env.LANGCHAIN_ENDPOINT = env.LANGCHAIN_ENDPOINT || endpoint;
 
     env.LANGSMITH_API_KEY = env.LANGSMITH_API_KEY || apiKey;
     env.LANGSMITH_TRACING = env.LANGSMITH_TRACING || tracing;
-    env.LANGSMITH_PROJECT = env.LANGSMITH_PROJECT || project;
     env.LANGSMITH_ENDPOINT = env.LANGSMITH_ENDPOINT || endpoint;
+
+    // Agent Builder addressing (LANGSMITH_AGENT_ID + LANGSMITH_AGENT_ENVIRONMENT) conflicts
+    // with LANGSMITH_PROJECT / LANGCHAIN_PROJECT in the LangSmith SDK; only normalize project
+    // env vars when Agent Builder addressing is absent or a project was explicitly configured.
+    if (!agentProject || explicitProject) {
+      env.LANGCHAIN_PROJECT = env.LANGCHAIN_PROJECT || project;
+      env.LANGSMITH_PROJECT = env.LANGSMITH_PROJECT || project;
+    }
   }
 
   return { tracingV2: tracing, apiKey, project, endpoint };

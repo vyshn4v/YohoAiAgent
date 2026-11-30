@@ -49,7 +49,7 @@ describe('LangSmith Tracing Configuration & Traceable Integration', () => {
     expect(mockEnv.LANGSMITH_PROJECT).toBe('custom-project');
   });
 
-  it('derives agent project from LANGSMITH_AGENT_ID and LANGSMITH_AGENT_ENVIRONMENT when project is unset', () => {
+  it('derives summary project from LANGSMITH_AGENT_* without setting conflicting project env vars', () => {
     const mockEnv: Record<string, string | undefined> = {
       LANGSMITH_API_KEY: 'lsv2_test_key_value',
       LANGSMITH_TRACING: 'true',
@@ -60,8 +60,21 @@ describe('LangSmith Tracing Configuration & Traceable Integration', () => {
     const result = configureLangSmithEnv(mockEnv);
 
     expect(result.project).toBe('mylocalagent-local');
-    expect(mockEnv.LANGSMITH_PROJECT).toBe('mylocalagent-local');
-    expect(mockEnv.LANGCHAIN_PROJECT).toBe('mylocalagent-local');
+    expect(mockEnv.LANGSMITH_PROJECT).toBeUndefined();
+    expect(mockEnv.LANGCHAIN_PROJECT).toBeUndefined();
+  });
+
+  it('normalizes project env vars in classic project mode when LANGSMITH_AGENT_* is unset', () => {
+    const mockEnv: Record<string, string | undefined> = {
+      LANGSMITH_API_KEY: 'lsv2_test_key_value',
+      LANGSMITH_TRACING: 'true',
+    };
+
+    const result = configureLangSmithEnv(mockEnv);
+
+    expect(result.project).toBe('ai-portfolio-agent');
+    expect(mockEnv.LANGSMITH_PROJECT).toBe('ai-portfolio-agent');
+    expect(mockEnv.LANGCHAIN_PROJECT).toBe('ai-portfolio-agent');
   });
 
   it('executes traceable-wrapped decision, retrieval, and generator nodes cleanly with RunnableConfig', async () => {
