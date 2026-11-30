@@ -59,6 +59,34 @@ Brototype Institute of Technology
     expect(skillsChunk?.content).toContain('LangGraph');
   });
 
+  it('splits large resume sections and long lines into compact chunks without losing section titles', () => {
+    const bullets = Array.from(
+      { length: 10 },
+      (_, idx) =>
+        `- Built scalable microservice module ${idx + 1} with TypeScript, PostgreSQL pgvector indexing, and Redis queues.`
+    ).join('\n');
+    const longSingleParagraph =
+      'Designed distributed multi-agent backend pipelines using LangGraph, Express SSE streaming, BullMQ workers, and PostgreSQL vector search. '.repeat(
+        6
+      );
+
+    const largeResume = `
+EXPERIENCE
+${bullets}
+
+PROJECTS
+${longSingleParagraph}
+    `.trim();
+
+    const chunks = chunkResumeText(largeResume);
+
+    expect(chunks.length).toBeGreaterThanOrEqual(4);
+    expect(chunks.every((c) => c.content.length <= 500)).toBe(true);
+    expect(chunks.some((c) => c.title === 'EXPERIENCE')).toBe(true);
+    expect(chunks.some((c) => c.title === 'PROJECTS')).toBe(true);
+    expect(() => chunkResumeText('short', 10)).toThrow('at least 50');
+  });
+
   it('should return a friendly notice and exit safely when PDF is not yet present', async () => {
     const result = await ingestResumePdf('data/non_existent_resume_file.pdf');
 

@@ -36,10 +36,73 @@ export async function extractPdfText(buffer: Buffer): Promise<{ text: string; pa
   }
 }
 
+const DEFAULT_MAX_CHUNK_CHARS = 500;
+
+function splitLongSegment(segment: string, maxChars: number): string[] {
+  if (segment.length <= maxChars) return [segment];
+  const parts: string[] = [];
+  let remaining = segment.trim();
+
+  while (remaining.length > maxChars) {
+    let cut = remaining.lastIndexOf('. ', maxChars);
+    if (cut < Math.floor(maxChars * 0.4)) {
+      cut = remaining.lastIndexOf(' ', maxChars);
+    }
+    if (cut <= 0) {
+      cut = maxChars;
+    } else if (remaining[cut] === '.') {
+      cut += 1;
+    }
+    parts.push(remaining.slice(0, cut).trim());
+    remaining = remaining.slice(cut).trim();
+  }
+
+  if (remaining) parts.push(remaining);
+  return parts;
+}
+
+function splitSectionContent(content: string, maxChars: number): string[] {
+  const trimmed = content.trim();
+  if (!trimmed) return [];
+  if (trimmed.length <= maxChars) return [trimmed];
+
+  const units = trimmed
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .flatMap((line) => splitLongSegment(line, maxChars));
+
+  const subChunks: string[] = [];
+  let buffer = '';
+
+  for (const unit of units) {
+    const candidate = buffer ? `${buffer}\n${unit}` : unit;
+    if (candidate.length > maxChars && buffer) {
+      subChunks.push(buffer);
+      buffer = unit;
+    } else {
+      buffer = candidate;
+    }
+  }
+
+  if (buffer) {
+    subChunks.push(buffer);
+  }
+  return subChunks;
+}
+
 /**
- * Splits raw resume text into logical, structured semantic chunks.
+ * Splits raw resume text into compact semantic chunks bounded by maxChunkChars
+ * so pgvector retrieval stays focused and minimizes prompt token consumption.
  */
-export function chunkResumeText(text: string): Array<{ title: string; content: string }> {
+export function chunkResumeText(
+  text: string,
+  maxChunkChars = DEFAULT_MAX_CHUNK_CHARS
+): Array<{ title: string; content: string }> {
+  if (!Number.isFinite(maxChunkChars) || maxChunkChars < 50) {
+    throw new Error('maxChunkChars must be at least 50.');
+  }
+
   const normalized = text.replace(/\r\n/g, '\n').trim();
   if (!normalized) return [];
 
@@ -59,7 +122,7 @@ export function chunkResumeText(text: string): Array<{ title: string; content: s
   ];
 
   const lines = normalized.split('\n');
-  const chunks: Array<{ title: string; content: string }> = [];
+  const rawSections: Array<{ title: string; content: string }> = [];
   let currentTitle = 'Overview';
   let currentLines: string[] = [];
 
@@ -67,52 +130,44 @@ export function chunkResumeText(text: string): Array<{ title: string; content: s
     const trimmed = line.trim();
     const upper = trimmed.toUpperCase();
 
-    // Check if line matches a known section header
     const matchedHeader = sectionHeaders.find(
       (h) => upper === h || upper === `${h}:` || upper.startsWith(`${h} —`) || upper.startsWith(`${h} -`)
     );
 
-    if (matchedHeader && currentLines.length > 0) {
-      chunks.push({
-        title: currentTitle,
-        content: currentLines.join('\n').trim(),
-      });
+    if (matchedHeader) {
+      if (currentLines.length > 0) {
+        rawSections.push({
+          title: currentTitle,
+          content: currentLines.join('\n').trim(),
+        });
+        currentLines = [];
+      }
       currentTitle = matchedHeader;
-      currentLines = [];
     } else if (trimmed) {
       currentLines.push(trimmed);
     }
   }
 
   if (currentLines.length > 0) {
-    chunks.push({
+    rawSections.push({
       title: currentTitle,
       content: currentLines.join('\n').trim(),
     });
   }
 
-  // If text didn't match known headers, break into ~500-word sliding chunks
-  if (chunks.length <= 1 && normalized.length > 1500) {
-    const paragraphs = normalized.split(/\n\s*\n/);
-    const subChunks: Array<{ title: string; content: string }> = [];
-    let buffer = '';
-    let idx = 1;
-
-    for (const p of paragraphs) {
-      if ((buffer + '\n' + p).length > 1200) {
-        subChunks.push({ title: `Resume Section ${idx++}`, content: buffer.trim() });
-        buffer = p;
-      } else {
-        buffer = buffer ? `${buffer}\n\n${p}` : p;
-      }
-    }
-    if (buffer) {
-      subChunks.push({ title: `Resume Section ${idx}`, content: buffer.trim() });
-    }
-    return subChunks;
+  const compactChunks: Array<{ title: string; content: string }> = [];
+  for (const section of rawSections) {
+    const parts = splitSectionContent(section.content, maxChunkChars);
+    const isUntitledMulti = section.title === 'Overview' && rawSections.length === 1 && parts.length > 1;
+    parts.forEach((part, idx) => {
+      compactChunks.push({
+        title: isUntitledMulti ? `Resume Section ${idx + 1}` : section.title,
+        content: part,
+      });
+    });
   }
 
-  return chunks;
+  return compactChunks;
 }
 
 /**
