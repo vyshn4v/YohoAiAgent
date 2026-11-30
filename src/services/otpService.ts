@@ -319,6 +319,20 @@ export async function hasActiveOtp(email: string): Promise<boolean> {
 }
 
 /**
+ * Clears the dispatch marker only when it still corresponds to the given failed OTP job ID.
+ */
+export async function clearOtpDispatchForJob(email: string, jobId?: string): Promise<void> {
+  const { otpKey, dispatchedKey } = otpRedisKeys(email);
+  const currentOtpHash = await redisClient.get(otpKey);
+  if (!currentOtpHash) {
+    return;
+  }
+  if (!jobId || otpJobIdFromHash(currentOtpHash) === jobId) {
+    await redisClient.del(dispatchedKey);
+  }
+}
+
+/**
  * Checks if an active OTP exists AND its hash was dispatched (reconciling via BullMQ Redis job state if needed).
  */
 export async function hasDispatchedOtp(email: string): Promise<boolean> {
@@ -331,10 +345,17 @@ export async function hasDispatchedOtp(email: string): Promise<boolean> {
     if (!otpHash) {
       return false;
     }
+    const queuedJob = await emailQueue.getJob(otpJobIdFromHash(otpHash)).catch(() => null);
+    const jobFailed =
+      queuedJob && typeof queuedJob.isFailed === 'function'
+        ? await queuedJob.isFailed().catch(() => false)
+        : false;
+    if (jobFailed) {
+      return false;
+    }
     if (dispatchedHash && otpHash === dispatchedHash) {
       return true;
     }
-    const queuedJob = await emailQueue.getJob(otpJobIdFromHash(otpHash)).catch(() => null);
     if (!queuedJob) {
       return false;
     }

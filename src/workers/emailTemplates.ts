@@ -78,3 +78,39 @@ export function buildLeadNotificationEmail(params: {
           `,
   };
 }
+
+export function buildUserConfirmationEmail(params: {
+  name: string;
+  email: string;
+  phone: string;
+  reason: string;
+}) {
+  const cleanName = sanitizeEmailHeader(params.name);
+  const cleanEmail = sanitizeEmailHeader(params.email);
+  const cleanPhone = sanitizeEmailHeader(params.phone);
+  const safeName = escapeHtml(cleanName);
+  const safeEmail = escapeHtml(cleanEmail);
+  const safePhone = escapeHtml(cleanPhone);
+  const safeReason = escapeHtml(params.reason);
+
+  return {
+    subject: 'Consultation Request Confirmed - Vyshnav P C',
+    text: `Hello ${cleanName},\n\nYour email (${cleanEmail}) has been verified and your consultation request has been confirmed.\n\nSummary:\n- Name: ${cleanName}\n- Email: ${cleanEmail}\n- Phone: ${cleanPhone}\n- Reason: ${params.reason}\n\nVyshnav P C will review your details and reach out within 24 hours.`,
+    html: `
+            <div style="font-family: Arial, sans-serif; padding: 20px; color: #333; max-width: 600px; border: 1px solid #e0e0e0; border-radius: 8px;">
+              <h2 style="color: #2b6cb0;">Consultation Request Confirmed</h2>
+              <p>Hello ${safeName},</p>
+              <p>Your email has been verified and your consultation booking with Vyshnav P C is confirmed.</p>
+              <table style="width: 100%; border-collapse: collapse; margin-top: 15px;">
+                <tr><td style="padding: 8px; font-weight: bold; width: 120px;">Name:</td><td style="padding: 8px;">${safeName}</td></tr>
+                <tr><td style="padding: 8px; font-weight: bold;">Email:</td><td style="padding: 8px;">${safeEmail}</td></tr>
+                <tr><td style="padding: 8px; font-weight: bold;">Phone:</td><td style="padding: 8px;">${safePhone}</td></tr>
+                <tr><td style="padding: 8px; font-weight: bold;">Reason:</td><td style="padding: 8px;">${safeReason}</td></tr>
+              </table>
+              <div style="margin-top: 20px; padding: 12px; background: #ebf8ff; border-left: 4px solid #3182ce; color: #2b6cb0;">
+                Vyshnav P C will review your details and reach out within <strong>24 hours</strong>.
+              </div>
+            </div>
+          `,
+  };
+}

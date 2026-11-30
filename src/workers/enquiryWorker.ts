@@ -2,7 +2,7 @@ import { Worker, Job } from 'bullmq';
 import { createRedisConnection, REDIS_KEY_PREFIX } from '../services/redisClient.js';
 import { EnquiryJobData } from '../queues/enquiryQueue.js';
 import { saveEnquiry } from '../services/enquiryService.js';
-import { enqueueLeadNotification } from '../queues/emailQueue.js';
+import { enqueueLeadNotification, enqueueUserConfirmation } from '../queues/emailQueue.js';
 import { createNodeLogger } from '../utils/nodeLogger.js';
 
 /**
@@ -19,8 +19,10 @@ export async function processEnquiryJob(
   // 1. Persist to PostgreSQL (ON CONFLICT DO NOTHING — safe to retry)
   await saveEnquiry({ id: enquiryId, name, email, phone, reason, status: 'confirmed', createdAt });
 
-  // 2. Notify host via email queue (receipt key in Redis deduplicates across retries)
-  await enqueueLeadNotification({ enquiryId, name, email, phone, reason });
+  // 2. Notify host and send confirmation email to the visitor (receipt keys in Redis deduplicate across retries)
+  const emailLead = { enquiryId, name, email, phone, reason };
+  await enqueueLeadNotification(emailLead);
+  await enqueueUserConfirmation(emailLead);
 
   log.done({ enquiryId });
 }

@@ -1,7 +1,8 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { Redis } from 'ioredis';
-import { emailQueue } from '../src/queues/emailQueue.js';
+import { emailQueue, otpJobIdFromHash } from '../src/queues/emailQueue.js';
 import {
+  clearOtpDispatchForJob,
   CONSUME_OTP_LUA,
   consumeVerifiedEmail,
   generateOtp,
@@ -402,6 +403,26 @@ describe('OTP Service', () => {
     );
     await markOtpDispatched(testEmail, hashB);
     expect(await hasDispatchedOtp(testEmail)).toBe(true);
+  });
+
+  it('ignores failed BullMQ OTP jobs and clears dispatch marker when the active OTP job fails', async () => {
+    const hashA = await storeHashedOtp(testEmail, '111111');
+    await markOtpDispatched(testEmail, hashA);
+
+    vi.spyOn(emailQueue, 'getJob').mockResolvedValueOnce({
+      id: otpJobIdFromHash(hashA),
+      isFailed: async () => true,
+    } as any);
+    expect(await hasDispatchedOtp(testEmail)).toBe(false);
+
+    // Mismatched failed job ID does not erase a newer OTP's dispatch marker
+    await clearOtpDispatchForJob(testEmail, 'otp-different-job');
+    expect(await hasDispatchedOtp(testEmail)).toBe(true);
+
+    // Matching failed job ID clears the stale dispatch marker cleanly
+    await clearOtpDispatchForJob(testEmail, otpJobIdFromHash(hashA));
+    vi.spyOn(emailQueue, 'getJob').mockResolvedValueOnce(null);
+    expect(await hasDispatchedOtp(testEmail)).toBe(false);
   });
 
   it('assigns unique grant IDs per verification and skips consumption if grant is missing or newer', async () => {

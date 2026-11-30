@@ -19,6 +19,7 @@ import {
 import {
   buildLeadNotificationEmail,
   buildOtpEmail,
+  buildUserConfirmationEmail,
   escapeHtml,
 } from '../src/workers/emailTemplates.js';
 
@@ -532,6 +533,16 @@ describe('SOLID Module Unit Tests', () => {
       const otpMail = buildOtpEmail({ name: "Bob\r\nSubject: Hijacked", otp: '123456' });
       expect(otpMail.subject).not.toMatch(/[\r\n]/);
       expect(otpMail.text).not.toContain('\r');
+
+      const confirmMail = buildUserConfirmationEmail({
+        name: "Cara\r\nBcc: evil@example.com",
+        email: "cara@example.com\n",
+        phone: '+1 555-0199',
+        reason: 'Discuss <Script>',
+      });
+      expect(confirmMail.text).not.toContain('\r');
+      expect(confirmMail.html).toContain('Discuss &lt;Script&gt;');
+      expect(confirmMail.html).toContain('Cara');
     });
   });
 

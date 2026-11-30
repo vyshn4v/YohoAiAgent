@@ -49,6 +49,14 @@ export function decryptOtpPayload(payload: string): string {
   ]).toString('utf8');
 }
 
+export interface LeadEmailDetails {
+  enquiryId?: string;
+  name: string;
+  email: string;
+  phone: string;
+  reason: string;
+}
+
 export interface LeadNotificationPayload {
   type: 'lead_notification';
   name: string;
@@ -57,7 +65,15 @@ export interface LeadNotificationPayload {
   reason: string;
 }
 
-export type EmailJobData = OtpEmailPayload | LeadNotificationPayload;
+export interface UserConfirmationPayload {
+  type: 'user_confirmation';
+  name: string;
+  email: string;
+  phone: string;
+  reason: string;
+}
+
+export type EmailJobData = OtpEmailPayload | LeadNotificationPayload | UserConfirmationPayload;
 
 const redisConnection = createRedisConnection();
 redisConnection.on('error', (err: any) => {
@@ -111,32 +127,28 @@ export async function enqueueOtpEmail(
   return job.id;
 }
 
-function leadNotificationReceiptKey(enquiryId: string): string {
-  return redisKey(`lead_notified-${enquiryId}`);
-}
-
-/**
- * Enqueues a notification email to the host when a lead is scheduled.
- * Uses a BullMQ-valid jobId and a durable 30-day receipt written only after enqueue succeeds.
- */
-export async function enqueueLeadNotification(lead: {
-  enquiryId?: string;
-  name: string;
-  email: string;
-  phone: string;
-  reason: string;
-}) {
+async function enqueueEnquiryEmail(
+  options: {
+    type: 'lead_notification' | 'user_confirmation';
+    jobIdPrefix: string;
+    receiptPrefix: string;
+  },
+  lead: LeadEmailDetails
+) {
   const { enquiryId, ...payload } = lead;
   const fallbackEmailHash = crypto
     .createHash('sha256')
     .update(lead.email.toLowerCase().trim())
     .digest('hex')
     .slice(0, 12);
-  const stableJobId = enquiryId ? `lead-${enquiryId}` : `lead-${fallbackEmailHash}-${Date.now()}`;
+  const stableJobId = enquiryId
+    ? `${options.jobIdPrefix}-${enquiryId}`
+    : `${options.jobIdPrefix}-${fallbackEmailHash}-${Date.now()}`;
+  const receiptKey = enquiryId ? redisKey(`${options.receiptPrefix}-${enquiryId}`) : null;
 
-  if (enquiryId && redisClient.status !== 'end') {
+  if (receiptKey && redisClient.status !== 'end') {
     try {
-      const existingReceipt = await redisClient.get(leadNotificationReceiptKey(enquiryId));
+      const existingReceipt = await redisClient.get(receiptKey);
       if (existingReceipt) {
         return existingReceipt;
       }
@@ -146,9 +158,9 @@ export async function enqueueLeadNotification(lead: {
   }
 
   const job = await emailQueue.add(
-    'lead_notification',
+    options.type,
     {
-      type: 'lead_notification',
+      type: options.type,
       ...payload,
     },
     {
@@ -158,18 +170,42 @@ export async function enqueueLeadNotification(lead: {
   );
 
   const acceptedId = job?.id ? String(job.id) : stableJobId;
-  if (enquiryId && redisClient.status !== 'end') {
+  if (receiptKey && redisClient.status !== 'end') {
     try {
-      await redisClient.set(
-        leadNotificationReceiptKey(enquiryId),
-        acceptedId,
-        'EX',
-        LEAD_RECEIPT_TTL_SECONDS
-      );
+      await redisClient.set(receiptKey, acceptedId, 'EX', LEAD_RECEIPT_TTL_SECONDS);
     } catch {
       // BullMQ removeOnComplete retention still guards near-term retries if receipt write fails
     }
   }
 
   return acceptedId;
+}
+
+/**
+ * Enqueues a notification email to the host when a lead is scheduled.
+ * Uses a BullMQ-valid jobId and a durable 30-day receipt written only after enqueue succeeds.
+ */
+export async function enqueueLeadNotification(lead: LeadEmailDetails) {
+  return enqueueEnquiryEmail(
+    {
+      type: 'lead_notification',
+      jobIdPrefix: 'lead',
+      receiptPrefix: 'lead_notified',
+    },
+    lead
+  );
+}
+
+/**
+ * Enqueues a confirmation email to the user who scheduled a verified consultation.
+ */
+export async function enqueueUserConfirmation(lead: LeadEmailDetails) {
+  return enqueueEnquiryEmail(
+    {
+      type: 'user_confirmation',
+      jobIdPrefix: 'confirm',
+      receiptPrefix: 'user_confirmed',
+    },
+    lead
+  );
 }

@@ -681,9 +681,10 @@ describe('Agent Tools', () => {
       await closePgPool();
     });
 
-    it('enquiryWorker persists to PostgreSQL and then enqueues host notification email', async () => {
+    it('enquiryWorker persists to PostgreSQL and then enqueues host notification and user confirmation emails', async () => {
       const saveSpy = vi.spyOn(enquiryService, 'saveEnquiry').mockResolvedValueOnce();
       const notifySpy = vi.spyOn(emailQueue, 'enqueueLeadNotification').mockResolvedValueOnce('lead-job-1' as any);
+      const confirmSpy = vi.spyOn(emailQueue, 'enqueueUserConfirmation').mockResolvedValueOnce('confirm-job-1' as any);
 
       await processEnquiryJob({
         enquiryId: 'enq-worker-1',
@@ -704,6 +705,13 @@ describe('Agent Tools', () => {
         createdAt: '2026-11-29T13:00:00.000Z',
       });
       expect(notifySpy).toHaveBeenCalledWith({
+        enquiryId: 'enq-worker-1',
+        name: 'Charlie',
+        email: 'charlie@example.com',
+        phone: '+1 555-0300',
+        reason: 'Team Workshop',
+      });
+      expect(confirmSpy).toHaveBeenCalledWith({
         enquiryId: 'enq-worker-1',
         name: 'Charlie',
         email: 'charlie@example.com',
@@ -779,6 +787,57 @@ describe('Agent Tools', () => {
       });
       const lastJobOpts = addSpy.mock.calls[addSpy.mock.calls.length - 1]?.[2] as any;
       expect(lastJobOpts.jobId).not.toContain(':');
+    });
+
+    it('enqueues and delivers visitor confirmation email with durable deduplication', async () => {
+      const mock = createToolRedisMock();
+      const addSpy = vi
+        .spyOn(emailQueue.emailQueue, 'add')
+        .mockResolvedValueOnce({ id: 'confirm-enq-456' } as any);
+
+      const lead = {
+        enquiryId: 'enq-456',
+        name: 'Dana',
+        email: 'dana@example.com',
+        phone: '+1 555-0400',
+        reason: 'Architecture Review',
+      };
+
+      const jobId = await emailQueue.enqueueUserConfirmation(lead);
+      expect(jobId).toBe('confirm-enq-456');
+      expect(mock.store.has(redisKey('user_confirmed-enq-456'))).toBe(true);
+      expect(addSpy).toHaveBeenCalledWith(
+        'user_confirmation',
+        expect.objectContaining({ type: 'user_confirmation', email: 'dana@example.com' }),
+        expect.objectContaining({ jobId: 'confirm-enq-456' })
+      );
+
+      // Duplicate retry uses durable receipt without re-adding to BullMQ
+      expect(await emailQueue.enqueueUserConfirmation(lead)).toBe('confirm-enq-456');
+      expect(addSpy).toHaveBeenCalledTimes(1);
+
+      // Email worker sends confirmation directly to the visitor email address
+      vi.spyOn(console, 'log').mockImplementation(() => {});
+      const sendMailSpy = vi.fn().mockResolvedValueOnce({ messageId: 'msg-confirm-1' });
+      const res = await processEmailJob(
+        {
+          type: 'user_confirmation',
+          name: 'Dana',
+          email: 'dana@example.com',
+          phone: '+1 555-0400',
+          reason: 'Architecture Review',
+        },
+        { sendMail: sendMailSpy } as any,
+        'confirm-enq-456'
+      );
+
+      expect(res).toEqual({ messageId: 'msg-confirm-1', email: 'dana@example.com' });
+      expect(sendMailSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          to: 'dana@example.com',
+          subject: expect.stringContaining('Confirmed'),
+        })
+      );
     });
 
     it('encrypts OTP in BullMQ job payload instead of storing plaintext OTP in Redis', async () => {

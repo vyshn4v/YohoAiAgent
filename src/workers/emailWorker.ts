@@ -2,9 +2,13 @@ import { Worker, Job } from 'bullmq';
 import nodemailer, { type Transporter } from 'nodemailer';
 import { config } from '../config/index.js';
 import { createRedisConnection, REDIS_KEY_PREFIX } from '../services/redisClient.js';
-import { hashOtp, markOtpDispatched } from '../services/otpService.js';
+import { clearOtpDispatchForJob, hashOtp, markOtpDispatched } from '../services/otpService.js';
 import { decryptOtpPayload, EmailJobData } from '../queues/emailQueue.js';
-import { buildLeadNotificationEmail, buildOtpEmail } from './emailTemplates.js';
+import {
+  buildLeadNotificationEmail,
+  buildOtpEmail,
+  buildUserConfirmationEmail,
+} from './emailTemplates.js';
 
 let transporterPromise: Promise<Transporter> | null = null;
 
@@ -97,6 +101,18 @@ export async function processEmailJob(
     return { messageId: info.messageId };
   }
 
+  if (data.type === 'user_confirmation') {
+    const template = buildUserConfirmationEmail(data);
+    const info = await mailer.sendMail({
+      from: config.smtp.from,
+      to: data.email,
+      ...template,
+    });
+
+    console.log(`[EmailWorker] Confirmation email delivered to user (${data.email}).`);
+    return { messageId: info.messageId, email: data.email };
+  }
+
   throw new Error('Unknown job data type');
 }
 
@@ -118,6 +134,10 @@ export function startEmailWorker(): Worker<EmailJobData> {
 
   worker.on('failed', (job, err) => {
     console.error(`[EmailWorker] Job ${job?.id} failed: ${err.message}`);
+    const maxAttempts = job?.opts?.attempts ?? 1;
+    if (job?.data?.type === 'otp_email' && job.attemptsMade >= maxAttempts) {
+      void clearOtpDispatchForJob(job.data.email, job.id ? String(job.id) : undefined).catch(() => {});
+    }
   });
 
   return worker;

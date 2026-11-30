@@ -162,7 +162,7 @@ async function handleOtpVerificationFlow(params: {
   });
 
   const replyMsg = confirmed
-    ? 'Your email has been successfully verified! ✅ Vyshnav will review your details and reach out within 24 hours.'
+    ? 'Your email has been successfully verified and your consultation booking is confirmed! ✅ A confirmation email is on its way, and Vyshnav will review your details and reach out within 24 hours.'
     : `Unable to finalize consultation: ${scheduleParsed.message || 'Please try again later.'}`;
 
   return buildScheduleReply(replyMsg, leadInfo, {
@@ -196,7 +196,7 @@ async function handleBookingOrOtpDispatchFlow(params: {
   if (scheduleParsed.status === 'confirmed') {
     log.done({ outcome: 'booking_confirmed', isVerified: false });
     return buildScheduleReply(
-      'Your consultation is confirmed! ✅ Vyshnav will review your details and reach out within 24 hours.',
+      'Your consultation booking is confirmed! ✅ A confirmation email is on its way, and Vyshnav will review your details and reach out within 24 hours.',
       leadInfo,
       { isVerified: false, confirmedEnquiryId: scheduleParsed.enquiryId ?? null }
     );
@@ -207,7 +207,7 @@ async function handleBookingOrOtpDispatchFlow(params: {
     if (!resendRequested && (await hasDispatchedOtp(leadInfo.email))) {
       log.done({ outcome: 'otp_already_active' });
       return buildScheduleReply(
-        `A 6-digit verification code was already sent to ${leadInfo.email}. Please enter that code here to confirm your booking.`,
+        `A 6-digit verification code was already sent to ${leadInfo.email}. Please enter that code here to confirm your booking (or type "resend otp" for a new code).`,
         leadInfo,
         {
           isVerified: false,
