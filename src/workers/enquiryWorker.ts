@@ -1,0 +1,71 @@
+import { Worker, Job } from 'bullmq';
+import { createRedisConnection, REDIS_KEY_PREFIX } from '../services/redisClient.js';
+import { EnquiryJobData } from '../queues/enquiryQueue.js';
+import { saveEnquiry } from '../services/enquiryService.js';
+import { enqueueLeadNotification, enqueueUserConfirmation } from '../queues/emailQueue.js';
+import { createNodeLogger } from '../utils/nodeLogger.js';
+
+/**
+ * Processes one confirmed-enquiry job: persists to PostgreSQL and enqueues host email notification.
+ * Both operations are idempotent across BullMQ retries.
+ */
+export async function processEnquiryJob(
+  data: EnquiryJobData,
+  log = createNodeLogger('EnquiryWorker')
+): Promise<void> {
+  const { enquiryId, name, email, phone, reason, createdAt } = data;
+  log.start({ enquiryId, email });
+
+  // 1. Persist to PostgreSQL (ON CONFLICT DO NOTHING — safe to retry)
+  await saveEnquiry({ id: enquiryId, name, email, phone, reason, status: 'confirmed', createdAt });
+
+  // 2. Notify host and send confirmation email to the visitor (receipt keys in Redis deduplicate across retries)
+  const emailLead = { enquiryId, name, email, phone, reason };
+  await enqueueLeadNotification(emailLead);
+  await enqueueUserConfirmation(emailLead);
+
+  log.done({ enquiryId });
+}
+
+/**
+ * Starts the BullMQ worker that persists confirmed enquiries to PostgreSQL
+ * and enqueues the host notification email.
+ */
+export function startEnquiryWorker(): Worker<EnquiryJobData> {
+  const redisConnection = createRedisConnection();
+  const log = createNodeLogger('EnquiryWorker');
+
+  const worker = new Worker<EnquiryJobData>(
+    'enquiry-queue',
+    async (job: Job<EnquiryJobData>) => {
+      await processEnquiryJob(job.data, log);
+    },
+    {
+      connection: redisConnection,
+      prefix: REDIS_KEY_PREFIX,
+      concurrency: 5,
+    }
+  );
+
+  worker.on('failed', (job, err) => {
+    if (process.env.NODE_ENV !== 'test') {
+      log.fail(err, { enquiryId: job?.data?.enquiryId });
+    }
+  });
+
+  return worker;
+}
+
+if (process.argv[1]?.includes('enquiryWorker')) {
+  console.log('[EnquiryWorker] Starting standalone BullMQ enquiry worker...');
+  const worker = startEnquiryWorker();
+
+  const shutdown = async () => {
+    console.log('[EnquiryWorker] Shutting down worker gracefully...');
+    await worker.close();
+    process.exit(0);
+  };
+
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+}

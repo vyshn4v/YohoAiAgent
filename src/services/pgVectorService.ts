@@ -1,5 +1,6 @@
 import pg from 'pg';
 import { config } from '../config/index.js';
+import { createNodeLogger } from '../utils/nodeLogger.js';
 
 const { Pool } = pg;
 
@@ -39,12 +40,20 @@ export function getPgPool(): pg.Pool {
   return pool;
 }
 
+function getValidatedDimension(): number {
+  const dimension = config.postgres.dimension || 768;
+  if (!Number.isInteger(dimension) || dimension <= 0 || dimension > 16000) {
+    throw new Error(`Invalid PGVECTOR_DIMENSION: ${dimension}`);
+  }
+  return dimension;
+}
+
 /**
  * Initializes the single table for resume chunks and ensures vector extension is created.
  */
 export async function initPgVectorTable(): Promise<boolean> {
   const p = getPgPool();
-  const dimension = config.postgres.dimension || 768;
+  const dimension = getValidatedDimension();
 
   try {
     // 1. Ensure pgvector extension
@@ -63,8 +72,7 @@ export async function initPgVectorTable(): Promise<boolean> {
       );
     `);
 
-    // 3. Use HNSW index (works cleanly on empty/small tables & after DELETE+INSERT without ivfflat zero-row bugs)
-    await p.query('DROP INDEX IF EXISTS resume_chunks_embedding_idx;');
+    // 3. Create HNSW cosine index if missing (skip DROP INDEX so live reads never lock on re-ingest)
     await p.query(`
       CREATE INDEX IF NOT EXISTS resume_chunks_hnsw_idx
       ON resume_chunks USING hnsw (embedding vector_cosine_ops);
@@ -95,22 +103,33 @@ export async function replaceResumeChunks(chunks: ChunkInput[]): Promise<number>
     // Delete previous chunks
     await client.query('DELETE FROM resume_chunks;');
 
-    // Batch insert new chunks
+    // Bulk insert new chunks (batched to stay well below Postgres's 65k bind parameter limit)
+    const BATCH_SIZE = 500;
     let inserted = 0;
-    for (const chunk of chunks) {
-      const vectorStr = `[${chunk.embedding.join(',')}]`;
-      await client.query(
-        `INSERT INTO resume_chunks (chunk_index, title, content, metadata, embedding)
-         VALUES ($1, $2, $3, $4, $5::vector);`,
-        [
+    for (let offset = 0; offset < chunks.length; offset += BATCH_SIZE) {
+      const batch = chunks.slice(offset, offset + BATCH_SIZE);
+      const placeholders: string[] = [];
+      const params: any[] = [];
+      for (let i = 0; i < batch.length; i++) {
+        const chunk = batch[i];
+        const base = i * 5;
+        placeholders.push(
+          `($${base + 1}, $${base + 2}, $${base + 3}, $${base + 4}, $${base + 5}::vector)`
+        );
+        params.push(
           chunk.chunkIndex,
           chunk.title,
           chunk.content,
           JSON.stringify(chunk.metadata || {}),
-          vectorStr,
-        ]
+          `[${chunk.embedding.join(',')}]`
+        );
+      }
+      await client.query(
+        `INSERT INTO resume_chunks (chunk_index, title, content, metadata, embedding)
+         VALUES ${placeholders.join(', ')};`,
+        params
       );
-      inserted++;
+      inserted += batch.length;
     }
 
     await client.query('COMMIT');
@@ -152,8 +171,8 @@ export async function searchResumeChunks(
       similarity: Number(r.similarity),
     }));
   } catch (error: any) {
-    console.warn(`[PgVector] Vector search query failed: ${error.message}`);
-    return [];
+    createNodeLogger('PgVector').fail(error, { step: 'search_resume_chunks' });
+    throw error;
   }
 }
 
