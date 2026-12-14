@@ -1,16 +1,195 @@
+import crypto from 'crypto';
 import { tool } from '@langchain/core/tools';
 import { z } from 'zod';
 import { v4 as uuidv4 } from 'uuid';
 import {
+  consumeVerifiedEmail,
   generateOtp,
+  getVerificationGeneration,
+  hasDispatchedOtp,
+  isEmailVerified,
+  markOtpDispatched,
+  otpRedisKeys,
+  rollbackOtpChallenge,
   storeHashedOtp,
   verifyEnteredOtp,
-  isEmailVerified,
 } from '../services/otpService.js';
-import { enqueueOtpEmail, enqueueLeadNotification } from '../queues/emailQueue.js';
-import { queryPinecone } from '../services/pineconeService.js';
-import { redisClient } from '../services/redisClient.js';
+import { enqueueOtpEmail } from '../queues/emailQueue.js';
+import { enqueueEnquiry } from '../queues/enquiryQueue.js';
+import { consumeRedisRateLimit, redisClient, redisKey } from '../services/redisClient.js';
 import { createNodeLogger } from '../utils/nodeLogger.js';
+
+const ENQUIRY_TTL_SECONDS = 86400 * 30; // 30 days
+const MAX_CONTACT_FIELD_LENGTH = 255;
+const MAX_REASON_LENGTH = 4000;
+const OTP_SEND_WINDOW_MS = 10 * 60 * 1000;
+const OTP_SEND_MAX_PER_EMAIL = 5;
+// shortcut: single-process mutex serializes same-email bookings in this replica; CLAIM_BOOKING_LUA enforces Redis grant exclusivity across replicas
+const emailBookingMutexes = new Map<string, Promise<void>>();
+
+interface BookingClaimRecord {
+  enquiryId: string;
+  fingerprint: string;
+  verificationGen: string;
+  persisted: boolean;
+  notified: boolean;
+  completed: boolean;
+  expiresAt: number;
+}
+
+// Atomically verify live verification + grant ID and claim the grant for one booking
+const CLAIM_BOOKING_LUA = `
+  local claimMeta = redis.call('get', KEYS[3])
+  if claimMeta then
+    return { 'EXISTING', redis.call('get', KEYS[4]) or '' }
+  end
+  if redis.call('get', KEYS[1]) ~= 'true' then
+    return { 'UNVERIFIED', '' }
+  end
+  local liveGrant = redis.call('get', KEYS[2]) or ''
+  if liveGrant == '' or liveGrant ~= ARGV[1] then
+    return { 'GRANT_MISMATCH', '' }
+  end
+  redis.call('set', KEYS[3], ARGV[2], 'EX', tonumber(ARGV[4]))
+  redis.call('set', KEYS[4], ARGV[3], 'EX', tonumber(ARGV[4]))
+  redis.call('set', KEYS[5], ARGV[1], 'EX', tonumber(ARGV[4]))
+  return { 'CLAIMED', ARGV[3] }
+`;
+
+// Atomically update both claim keys and conditionally delete retry pointer on completion
+const SAVE_BOOKING_CLAIM_LUA = `
+  redis.call('set', KEYS[1], ARGV[1], 'EX', tonumber(ARGV[3]))
+  redis.call('set', KEYS[2], ARGV[2], 'EX', tonumber(ARGV[3]))
+  if ARGV[4] == '1' then
+    redis.call('del', KEYS[3])
+  end
+  return 1
+`;
+
+
+function bookingClaimMetaKey(normalizedEmail: string, grantId: string): string {
+  return redisKey(`booking_claim_meta:${normalizedEmail}:${grantId}`);
+}
+
+function bookingClaimJsonKey(normalizedEmail: string, grantId: string): string {
+  return redisKey(`booking_claim:${normalizedEmail}:${grantId}`);
+}
+
+function bookingRetryKey(normalizedEmail: string, fpHash: string): string {
+  return redisKey(`booking_retry:${normalizedEmail}:${fpHash}`);
+}
+
+function hashFingerprint(fingerprint: string): string {
+  return crypto.createHash('sha256').update(fingerprint).digest('hex');
+}
+
+function buildEnquiryFingerprint(lead: { name: string; phone: string; reason: string }): string {
+  return JSON.stringify([lead.name.trim(), lead.phone.trim(), lead.reason.trim()]);
+}
+
+function buildBookingClaimMeta(claim: BookingClaimRecord): string {
+  const fpHash = hashFingerprint(claim.fingerprint);
+  return `${claim.completed ? '1' : '0'}|${claim.verificationGen}|${fpHash}|${claim.enquiryId}`;
+}
+
+function remainingClaimTtlSeconds(claim: BookingClaimRecord): number {
+  return Math.max(1, Math.min(ENQUIRY_TTL_SECONDS, Math.ceil((claim.expiresAt - Date.now()) / 1000)));
+}
+
+async function clearBookingClaimState(
+  normalizedEmail: string,
+  grantId: string,
+  fpHash?: string
+): Promise<void> {
+  const keysToDelete = [
+    bookingClaimMetaKey(normalizedEmail, grantId),
+    bookingClaimJsonKey(normalizedEmail, grantId),
+  ];
+  if (fpHash) {
+    keysToDelete.push(bookingRetryKey(normalizedEmail, fpHash));
+  }
+  try {
+    await redisClient.del(...keysToDelete);
+  } catch {
+    // Best-effort cleanup
+  }
+}
+
+async function saveBookingClaimState(normalizedEmail: string, claim: BookingClaimRecord): Promise<void> {
+  const ttl = remainingClaimTtlSeconds(claim);
+  const fpHash = hashFingerprint(claim.fingerprint);
+  await redisClient.eval(
+    SAVE_BOOKING_CLAIM_LUA,
+    3,
+    bookingClaimMetaKey(normalizedEmail, claim.verificationGen),
+    bookingClaimJsonKey(normalizedEmail, claim.verificationGen),
+    bookingRetryKey(normalizedEmail, fpHash),
+    buildBookingClaimMeta(claim),
+    JSON.stringify(claim),
+    String(ttl),
+    claim.completed ? '1' : '0'
+  );
+}
+
+async function loadClaimByGrant(
+  normalizedEmail: string,
+  grantId: string
+): Promise<BookingClaimRecord | null> {
+  if (!grantId) return null;
+  const raw = await redisClient.get(bookingClaimJsonKey(normalizedEmail, grantId));
+  if (!raw) return null;
+
+  const parsed = JSON.parse(raw) as BookingClaimRecord;
+  if (!parsed || parsed.expiresAt <= Date.now()) {
+    await clearBookingClaimState(normalizedEmail, grantId);
+    return null;
+  }
+  return parsed;
+}
+
+async function loadIncompleteClaimByFingerprint(
+  normalizedEmail: string,
+  fingerprint: string,
+  currentGrant: string
+): Promise<BookingClaimRecord | null> {
+  const fpHash = hashFingerprint(fingerprint);
+  const remoteGrant = await redisClient.get(bookingRetryKey(normalizedEmail, fpHash));
+  const candidateGrantId = remoteGrant || currentGrant;
+  if (!candidateGrantId) return null;
+
+  const claim = await loadClaimByGrant(normalizedEmail, candidateGrantId);
+  if (!claim || claim.completed || claim.fingerprint !== fingerprint) {
+    return null;
+  }
+  return claim;
+}
+
+async function withEmailBookingLock<T>(normalizedEmail: string, fn: () => Promise<T>): Promise<T> {
+  const prev = emailBookingMutexes.get(normalizedEmail) || Promise.resolve();
+  let release: () => void = () => {};
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const chained = prev.then(() => current);
+  emailBookingMutexes.set(normalizedEmail, chained);
+
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (emailBookingMutexes.get(normalizedEmail) === chained) {
+      emailBookingMutexes.delete(normalizedEmail);
+    }
+  }
+}
+
+/**
+ * Clears in-process async mutex queues (used in isolated tests).
+ */
+export function clearPendingBookingClaims(): void {
+  emailBookingMutexes.clear();
+}
 
 /**
  * Tool 1: send_verification_otp
@@ -23,11 +202,81 @@ export const sendVerificationOtpTool = tool(
     log.start({ hasName: Boolean(name) });
 
     try {
-      const otp = generateOtp();
-      await storeHashedOtp(email, otp);
-      const jobId = await enqueueOtpEmail(email, otp, name);
+      const normalizedEmail = email.toLowerCase().trim();
+      const withinLimit = await consumeRedisRateLimit(
+        `rate_limit:otp:${normalizedEmail}`,
+        OTP_SEND_MAX_PER_EMAIL,
+        OTP_SEND_WINDOW_MS
+      );
+      if (!withinLimit) {
+        log.warn('Blocked OTP dispatch due to per-email rate limit');
+        return JSON.stringify({
+          status: 'error',
+          message: 'Too many verification code requests for this email. Please wait a few minutes before requesting another code.',
+          uiAction: null,
+        });
+      }
 
-      log.done({ status: 'sent', jobId });
+      const otp = generateOtp();
+      const storedHash = await storeHashedOtp(email, otp);
+
+      let jobId: string | undefined;
+      try {
+        jobId = await enqueueOtpEmail(email, otp, name, storedHash);
+      } catch (queueError) {
+        await rollbackOtpChallenge(email, storedHash).catch(() => {});
+        throw queueError;
+      }
+
+      // Preserve queue acceptance on Redis errors (BullMQ Redis holds the job for reconciliation),
+      // while checking boolean false separately so superseded sends never prompt stale codes
+      let markerPersisted = false;
+      let supersededDispatched: boolean | null = null;
+      for (let attempt = 0; attempt < 2 && !markerPersisted; attempt++) {
+        try {
+          const marked = await markOtpDispatched(email, storedHash);
+          if (!marked) {
+            supersededDispatched = await hasDispatchedOtp(email);
+            break;
+          }
+          markerPersisted = true;
+        } catch (markerError: any) {
+          if (attempt === 1) {
+            log.warn('OTP job accepted in BullMQ Redis; dispatch marker write will reconcile on next check', {
+              jobId,
+              error: markerError?.message,
+            });
+          }
+        }
+      }
+
+      if (supersededDispatched !== null) {
+        if (supersededDispatched) {
+          log.done({ status: 'sent', superseded: true, jobId });
+          return JSON.stringify({
+            status: 'sent',
+            superseded: true,
+            message: `A newer 6-digit verification code has already been dispatched to ${email}. Please enter the latest code from your email.`,
+            uiAction: {
+              type: 'otp_input',
+              title: 'Enter 6-Digit Verification Code',
+              email,
+              length: 6,
+              placeholder: '123456',
+              description: `Please enter the latest 6-digit code sent to ${email}`,
+            },
+          });
+        }
+
+        log.warn('OTP dispatch was superseded before a newer challenge was dispatched', { jobId });
+        return JSON.stringify({
+          status: 'error',
+          message: `Verification code dispatch for ${email} was superseded. Please request a new verification code.`,
+          uiAction: null,
+        });
+      }
+
+      log.done({ status: 'sent', jobId, markerPersisted });
       return JSON.stringify({
         status: 'sent',
         message: `A 6-digit verification code has been dispatched to ${email}. Please enter the code to verify your email. (Note: Valid for 5 minutes).`,
@@ -120,46 +369,182 @@ export const scheduleEnquiryTool = tool(
     log.start({ hasName: Boolean(name), hasPhone: Boolean(phone), reasonLen: reason.length });
 
     try {
-      const verified = await isEmailVerified(email);
-      if (!verified) {
-        log.done({ status: 'unverified' });
+      if (!name?.trim() || !email?.trim() || !phone?.trim() || !reason?.trim()) {
+        log.warn('Blocked enquiry scheduling due to missing required details');
         return JSON.stringify({
-          status: 'unverified',
-          message: `Email ${email} has not been verified yet. Please request a verification OTP and verify your email before scheduling the meeting.`,
+          status: 'missing_fields',
+          message: 'All details (name, email, phone, and reason) are required to schedule an enquiry.',
         });
       }
 
-      // Persist enquiry in Redis
-      const enquiryId = uuidv4();
-      const enquiryData = {
-        id: enquiryId,
-        name,
-        email,
-        phone,
-        reason,
-        createdAt: new Date().toISOString(),
-        status: 'confirmed',
-      };
+      if (
+        name.trim().length > MAX_CONTACT_FIELD_LENGTH ||
+        email.trim().length > MAX_CONTACT_FIELD_LENGTH ||
+        phone.trim().length > MAX_CONTACT_FIELD_LENGTH ||
+        reason.trim().length > MAX_REASON_LENGTH
+      ) {
+        log.warn('Blocked enquiry scheduling due to field length limit');
+        return JSON.stringify({
+          status: 'invalid_fields',
+          message: `Contact fields (name, email, phone) must be at most ${MAX_CONTACT_FIELD_LENGTH} characters and reason at most ${MAX_REASON_LENGTH} characters.`,
+        });
+      }
 
-      await redisClient.set(
-        `enquiry:${enquiryId}`,
-        JSON.stringify(enquiryData),
-        'EX',
-        86400 * 30 // Retain for 30 days
-      );
+      const normalizedEmail = email.toLowerCase().trim();
+      const fingerprint = buildEnquiryFingerprint({ name, phone, reason });
+      const fpHash = hashFingerprint(fingerprint);
+      const { verifiedKey, verifiedGenKey } = otpRedisKeys(email);
 
-      // Add to enquiries list
-      await redisClient.lpush('enquiries:list', enquiryId);
+      return await withEmailBookingLock(normalizedEmail, async () => {
+        const verified = await isEmailVerified(email);
+        const currentGen = await getVerificationGeneration(email);
+        const retryClaim = await loadIncompleteClaimByFingerprint(
+          normalizedEmail,
+          fingerprint,
+          currentGen
+        );
+        let activeClaim: BookingClaimRecord | null = null;
 
-      // Enqueue notification email to host via BullMQ
-      await enqueueLeadNotification({ name, email, phone, reason });
+        // Reconcile/resume incomplete bookings for this fingerprint before returning unverified
+        if (retryClaim) {
+          if (retryClaim.persisted || (verified && currentGen)) {
+            // Either enquiry job was already enqueued, or this previously-authorized incomplete claim is retrying while verified
+            activeClaim = retryClaim;
+          } else if (!verified) {
+            await clearBookingClaimState(normalizedEmail, retryClaim.verificationGen, fpHash);
+          }
+        }
 
-      log.done({ status: 'confirmed', enquiryId });
-      return JSON.stringify({
-        status: 'confirmed',
-        enquiryId,
-        message: `Enquiry successfully scheduled! Vyshnav P C will get in touch with you at ${email} / ${phone} within 24 hours.`,
-        uiAction: null,
+        if (!activeClaim && (!verified || !currentGen)) {
+          log.done({ status: 'unverified' });
+          return JSON.stringify({
+            status: 'unverified',
+            message: `Email ${email} has not been verified yet. Please request a verification OTP and verify your email before scheduling the meeting.`,
+          });
+        }
+
+        if (!activeClaim) {
+          // Check whether this exact grant already holds a different/completed claim without touching older grants
+          const existingGrantClaim = await loadClaimByGrant(normalizedEmail, currentGen);
+          if (
+            existingGrantClaim &&
+            (existingGrantClaim.completed || existingGrantClaim.fingerprint !== fingerprint)
+          ) {
+            return JSON.stringify({
+              status: 'error',
+              message: 'This email verification was already claimed by another booking. Please request a new verification code.',
+            });
+          }
+
+          const attemptClaim = async (): Promise<BookingClaimRecord | string> => {
+            const candidateClaim: BookingClaimRecord = {
+              enquiryId: uuidv4(),
+              fingerprint,
+              verificationGen: currentGen,
+              persisted: false,
+              notified: false,
+              completed: false,
+              expiresAt: Date.now() + ENQUIRY_TTL_SECONDS * 1000,
+            };
+
+            const [claimStatus, claimJson] = (await redisClient.eval(
+              CLAIM_BOOKING_LUA,
+              5,
+              verifiedKey,
+              verifiedGenKey,
+              bookingClaimMetaKey(normalizedEmail, currentGen),
+              bookingClaimJsonKey(normalizedEmail, currentGen),
+              bookingRetryKey(normalizedEmail, fpHash),
+              currentGen,
+              buildBookingClaimMeta(candidateClaim),
+              JSON.stringify(candidateClaim),
+              String(ENQUIRY_TTL_SECONDS)
+            )) as [string, string];
+
+            if (claimStatus === 'UNVERIFIED') {
+              return JSON.stringify({
+                status: 'unverified',
+                message: `Email ${email} has not been verified yet. Please request a verification OTP and verify your email before scheduling the meeting.`,
+              });
+            }
+            if (claimStatus === 'GRANT_MISMATCH') {
+              return JSON.stringify({
+                status: 'error',
+                message: 'Email verification grant expired or changed. Please request a new verification code.',
+              });
+            }
+            if (claimStatus === 'EXISTING') {
+              const parsedExisting = claimJson ? (JSON.parse(claimJson) as BookingClaimRecord) : null;
+              if (!parsedExisting || parsedExisting.expiresAt <= Date.now()) {
+                await clearBookingClaimState(normalizedEmail, currentGen, fpHash);
+                throw new Error('Expired booking claim encountered; please retry.');
+              }
+              if (parsedExisting.fingerprint !== fingerprint || parsedExisting.completed) {
+                return JSON.stringify({
+                  status: 'error',
+                  message: 'This email verification was already claimed by another booking. Please request a new verification code.',
+                });
+              }
+              return parsedExisting;
+            }
+
+            return candidateClaim;
+          };
+
+          const claimResult = await attemptClaim();
+          if (typeof claimResult === 'string') {
+            return claimResult;
+          }
+          activeClaim = claimResult;
+        }
+
+        const enquiryId = activeClaim.enquiryId;
+
+        if (!activeClaim.persisted) {
+          // Enqueue job: worker writes to Postgres and notifies the host (both idempotent on retry)
+          try {
+            await enqueueEnquiry({
+              enquiryId,
+              name: name.trim(),
+              email: email.trim(),
+              phone: phone.trim(),
+              reason: reason.trim(),
+              createdAt: new Date().toISOString(),
+            });
+          } catch (enqueueError: any) {
+            log.fail(enqueueError, { step: 'enqueue_enquiry', enquiryId });
+            return JSON.stringify({
+              status: 'error',
+              enquiryId,
+              message: `Failed to enqueue enquiry: ${enqueueError.message}`,
+            });
+          }
+
+          activeClaim = { ...activeClaim, persisted: true, notified: true };
+          await saveBookingClaimState(normalizedEmail, activeClaim);
+        }
+
+        try {
+          await consumeVerifiedEmail(email, activeClaim.verificationGen);
+        } catch (consumeError: any) {
+          log.fail(consumeError, { step: 'consume_verified_email', enquiryId });
+          return JSON.stringify({
+            status: 'error',
+            enquiryId,
+            message: `Failed to finalize verification consumption: ${consumeError.message}`,
+          });
+        }
+
+        activeClaim = { ...activeClaim, completed: true };
+        await saveBookingClaimState(normalizedEmail, activeClaim);
+
+        log.done({ status: 'confirmed', enquiryId });
+        return JSON.stringify({
+          status: 'confirmed',
+          enquiryId,
+          message: `Enquiry successfully scheduled! Vyshnav P C will get in touch with you at ${email} / ${phone} within 24 hours.`,
+          uiAction: null,
+        });
       });
     } catch (error: any) {
       log.fail(error);
@@ -182,39 +567,8 @@ export const scheduleEnquiryTool = tool(
   }
 );
 
-/**
- * Tool 4: search_pinecone
- * Vector search retrieval tool for profile, skills, experience, and services.
- */
-export const searchPineconeTool = tool(
-  async ({ query }) => {
-    const log = createNodeLogger('Tool:search_pinecone');
-    log.start({ queryLen: query.length });
-
-    try {
-      const docs = await queryPinecone(query, 4);
-      log.done({ docs: docs.length });
-      return JSON.stringify(docs);
-    } catch (error: any) {
-      log.fail(error);
-      return JSON.stringify({
-        error: `Search error: ${error.message}`,
-      });
-    }
-  },
-  {
-    name: 'search_pinecone',
-    description:
-      'Searches the Pinecone knowledge base for Vyshnav P C’s job details, technical skills, projects, experience, and contact policies.',
-    schema: z.object({
-      query: z.string().describe('The search query or keywords to look up in the profile.'),
-    }),
-  }
-);
-
 export const agentTools = [
   sendVerificationOtpTool,
   verifyOtpTool,
   scheduleEnquiryTool,
-  searchPineconeTool,
 ];

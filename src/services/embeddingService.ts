@@ -47,38 +47,42 @@ export async function generateTextEmbedding(text: string): Promise<number[]> {
   const apiKey = config.gemini.apiKey || config.llm.apiKey;
   const isMockKey = !apiKey || apiKey.includes('your_') || apiKey.includes('placeholder') || apiKey === 'mock-key';
 
-  if (!isMockKey && process.env.NODE_ENV !== 'test') {
-    const log = createNodeLogger('EmbeddingService');
-    const client = getEmbeddingClient();
-    const candidateModels = [
-      config.models.embedding || 'gemini-embedding-2',
-      'gemini-embedding-001',
-      'text-embedding-004',
-    ];
-
-    for (const model of candidateModels) {
-      try {
-        const response = await client.embeddings.create({
-          model,
-          input: cleanText,
-          dimensions: dimension,
-        });
-
-        if (response?.data?.[0]?.embedding) {
-          return response.data[0].embedding;
-        }
-      } catch (err: any) {
-        if (err?.status === 404) {
-          log.warn('Embedding model returned 404; trying next candidate', { model });
-          continue; // Try next candidate
-        }
-        log.fail(err, { model });
-        break;
-      }
-    }
-
-    log.warn('Using deterministic fallback embedding vector');
+  if (process.env.NODE_ENV === 'test' || process.env.ALLOW_DETERMINISTIC_EMBEDDINGS === 'true') {
+    return generateDeterministicEmbedding(cleanText, dimension);
   }
 
-  return generateDeterministicEmbedding(cleanText, dimension);
+  if (isMockKey) {
+    throw new Error('Embedding API key is not configured.');
+  }
+
+  const log = createNodeLogger('EmbeddingService');
+  const client = getEmbeddingClient();
+  const candidateModels = [
+    config.models.embedding || 'gemini-embedding-2',
+    'gemini-embedding-001',
+    'text-embedding-004',
+  ];
+
+  for (const model of candidateModels) {
+    try {
+      const response = await client.embeddings.create({
+        model,
+        input: cleanText,
+        dimensions: dimension,
+      });
+
+      if (response?.data?.[0]?.embedding) {
+        return response.data[0].embedding;
+      }
+    } catch (err: any) {
+      if (err?.status === 404) {
+        log.warn('Embedding model returned 404; trying next candidate', { model });
+        continue;
+      }
+      log.fail(err, { model });
+      throw err;
+    }
+  }
+
+  throw new Error('Failed to generate text embedding from configured embedding models.');
 }

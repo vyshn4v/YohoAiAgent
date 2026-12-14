@@ -46,15 +46,15 @@ describe('PostgreSQL pgVector and Embedding Services', () => {
   });
 
   describe('pgVector Service', () => {
-    it('should handle database errors gracefully and return empty list on failure', async () => {
+    it('should propagate database errors on search failure instead of returning empty list', async () => {
+      vi.spyOn(console, 'error').mockImplementation(() => {});
       const pool = getPgPool();
       vi.spyOn(pool, 'query').mockRejectedValue(new Error('Connection refused'));
 
-      const results = await searchResumeChunks([0.1, 0.2, 0.3]);
-      expect(results).toEqual([]);
+      await expect(searchResumeChunks([0.1, 0.2, 0.3])).rejects.toThrow('Connection refused');
     });
 
-    it('should initialize table and index when database is connected', async () => {
+    it('should initialize table and index without dropping live HNSW index', async () => {
       const pool = getPgPool();
       const querySpy = vi.spyOn(pool, 'query').mockResolvedValue({ rows: [] } as any);
 
@@ -62,9 +62,10 @@ describe('PostgreSQL pgVector and Embedding Services', () => {
       expect(success).toBe(true);
       expect(querySpy).toHaveBeenCalledWith(expect.stringContaining('CREATE EXTENSION IF NOT EXISTS vector'));
       expect(querySpy).toHaveBeenCalledWith(expect.stringContaining('CREATE TABLE IF NOT EXISTS resume_chunks'));
+      expect(querySpy).not.toHaveBeenCalledWith(expect.stringContaining('DROP INDEX'));
     });
 
-    it('should replace chunks in an atomic transaction', async () => {
+    it('should replace chunks in one bulk INSERT inside an atomic transaction', async () => {
       const pool = getPgPool();
       const mockClient = {
         query: vi.fn().mockResolvedValue({ rows: [] }),
@@ -80,10 +81,21 @@ describe('PostgreSQL pgVector and Embedding Services', () => {
           embedding: [0.1, 0.2, 0.3],
           metadata: { page: 1 },
         },
+        {
+          chunkIndex: 1,
+          title: 'Skills',
+          content: 'TypeScript, Node.js, LangGraph',
+          embedding: [0.4, 0.5, 0.6],
+          metadata: { page: 2 },
+        },
       ];
 
       const count = await replaceResumeChunks(chunks);
-      expect(count).toBe(1);
+      expect(count).toBe(2);
+      const insertCalls = mockClient.query.mock.calls.filter(([sql]) =>
+        String(sql).startsWith('INSERT INTO resume_chunks')
+      );
+      expect(insertCalls).toHaveLength(1);
       expect(mockClient.query).toHaveBeenCalledWith('BEGIN');
       expect(mockClient.query).toHaveBeenCalledWith('DELETE FROM resume_chunks;');
       expect(mockClient.query).toHaveBeenCalledWith('COMMIT');

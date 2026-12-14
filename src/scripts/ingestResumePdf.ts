@@ -1,6 +1,5 @@
 import fs from 'fs';
 import path from 'path';
-import { fileURLToPath } from 'url';
 import { PDFParse } from 'pdf-parse';
 import { generateTextEmbedding } from '../services/embeddingService.js';
 import {
@@ -10,9 +9,6 @@ import {
   closePgPool,
 } from '../services/pgVectorService.js';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-
 export function parseArgs(argv: string[]): { filePath: string } {
   const fileArgIndex = argv.indexOf('--file');
   if (fileArgIndex !== -1 && argv[fileArgIndex + 1]) {
@@ -21,23 +17,92 @@ export function parseArgs(argv: string[]): { filePath: string } {
   return { filePath: path.resolve(process.cwd(), 'data/resume.pdf') };
 }
 
+let ingestInFlight: Promise<{ success: boolean; count: number; message: string }> | null = null;
+
 /**
  * Extracts raw text from a PDF buffer using PDFParse.
  */
 export async function extractPdfText(buffer: Buffer): Promise<{ text: string; pages: number }> {
   const parser = new PDFParse({ data: buffer });
-  const textResult = await parser.getText();
-  const info = await parser.getInfo();
-  return {
-    text: typeof textResult === 'string' ? textResult : (textResult as any)?.text || '',
-    pages: (info as any)?.numPages || 1,
-  };
+  try {
+    const textResult = await parser.getText();
+    const info = await parser.getInfo();
+    return {
+      text: typeof textResult === 'string' ? textResult : (textResult as any)?.text || '',
+      pages: (info as any)?.numPages || 1,
+    };
+  } finally {
+    await (parser as any).destroy?.().catch(() => {});
+  }
+}
+
+const DEFAULT_MAX_CHUNK_CHARS = 500;
+
+function splitLongSegment(segment: string, maxChars: number): string[] {
+  if (segment.length <= maxChars) return [segment];
+  const parts: string[] = [];
+  let remaining = segment.trim();
+
+  while (remaining.length > maxChars) {
+    let cut = remaining.lastIndexOf('. ', maxChars);
+    if (cut < Math.floor(maxChars * 0.4)) {
+      cut = remaining.lastIndexOf(' ', maxChars);
+    }
+    if (cut <= 0) {
+      cut = maxChars;
+    } else if (remaining[cut] === '.') {
+      cut += 1;
+    }
+    parts.push(remaining.slice(0, cut).trim());
+    remaining = remaining.slice(cut).trim();
+  }
+
+  if (remaining) parts.push(remaining);
+  return parts;
+}
+
+function splitSectionContent(content: string, maxChars: number): string[] {
+  const trimmed = content.trim();
+  if (!trimmed) return [];
+  if (trimmed.length <= maxChars) return [trimmed];
+
+  const units = trimmed
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .flatMap((line) => splitLongSegment(line, maxChars));
+
+  const subChunks: string[] = [];
+  let buffer = '';
+
+  for (const unit of units) {
+    const candidate = buffer ? `${buffer}\n${unit}` : unit;
+    if (candidate.length > maxChars && buffer) {
+      subChunks.push(buffer);
+      buffer = unit;
+    } else {
+      buffer = candidate;
+    }
+  }
+
+  if (buffer) {
+    subChunks.push(buffer);
+  }
+  return subChunks;
 }
 
 /**
- * Splits raw resume text into logical, structured semantic chunks.
+ * Splits raw resume text into compact semantic chunks bounded by maxChunkChars
+ * so pgvector retrieval stays focused and minimizes prompt token consumption.
  */
-export function chunkResumeText(text: string): Array<{ title: string; content: string }> {
+export function chunkResumeText(
+  text: string,
+  maxChunkChars = DEFAULT_MAX_CHUNK_CHARS
+): Array<{ title: string; content: string }> {
+  if (!Number.isFinite(maxChunkChars) || maxChunkChars < 50) {
+    throw new Error('maxChunkChars must be at least 50.');
+  }
+
   const normalized = text.replace(/\r\n/g, '\n').trim();
   if (!normalized) return [];
 
@@ -57,7 +122,7 @@ export function chunkResumeText(text: string): Array<{ title: string; content: s
   ];
 
   const lines = normalized.split('\n');
-  const chunks: Array<{ title: string; content: string }> = [];
+  const rawSections: Array<{ title: string; content: string }> = [];
   let currentTitle = 'Overview';
   let currentLines: string[] = [];
 
@@ -65,58 +130,62 @@ export function chunkResumeText(text: string): Array<{ title: string; content: s
     const trimmed = line.trim();
     const upper = trimmed.toUpperCase();
 
-    // Check if line matches a known section header
     const matchedHeader = sectionHeaders.find(
       (h) => upper === h || upper === `${h}:` || upper.startsWith(`${h} —`) || upper.startsWith(`${h} -`)
     );
 
-    if (matchedHeader && currentLines.length > 0) {
-      chunks.push({
-        title: currentTitle,
-        content: currentLines.join('\n').trim(),
-      });
+    if (matchedHeader) {
+      if (currentLines.length > 0) {
+        rawSections.push({
+          title: currentTitle,
+          content: currentLines.join('\n').trim(),
+        });
+        currentLines = [];
+      }
       currentTitle = matchedHeader;
-      currentLines = [];
     } else if (trimmed) {
       currentLines.push(trimmed);
     }
   }
 
   if (currentLines.length > 0) {
-    chunks.push({
+    rawSections.push({
       title: currentTitle,
       content: currentLines.join('\n').trim(),
     });
   }
 
-  // If text didn't match known headers, break into ~500-word sliding chunks
-  if (chunks.length <= 1 && normalized.length > 1500) {
-    const paragraphs = normalized.split(/\n\s*\n/);
-    const subChunks: Array<{ title: string; content: string }> = [];
-    let buffer = '';
-    let idx = 1;
-
-    for (const p of paragraphs) {
-      if ((buffer + '\n' + p).length > 1200) {
-        subChunks.push({ title: `Resume Section ${idx++}`, content: buffer.trim() });
-        buffer = p;
-      } else {
-        buffer = buffer ? `${buffer}\n\n${p}` : p;
-      }
-    }
-    if (buffer) {
-      subChunks.push({ title: `Resume Section ${idx}`, content: buffer.trim() });
-    }
-    return subChunks;
+  const compactChunks: Array<{ title: string; content: string }> = [];
+  for (const section of rawSections) {
+    const parts = splitSectionContent(section.content, maxChunkChars);
+    const isUntitledMulti = section.title === 'Overview' && rawSections.length === 1 && parts.length > 1;
+    parts.forEach((part, idx) => {
+      compactChunks.push({
+        title: isUntitledMulti ? `Resume Section ${idx + 1}` : section.title,
+        content: part,
+      });
+    });
   }
 
-  return chunks;
+  return compactChunks;
 }
 
 /**
- * Main PDF Ingestion runner.
+ * Main PDF Ingestion runner (serialized in-process so concurrent calls do not race on index/replace).
  */
 export async function ingestResumePdf(customPath?: string): Promise<{ success: boolean; count: number; message: string }> {
+  const run = (ingestInFlight ?? Promise.resolve()).then(() => runIngestResumePdf(customPath));
+  ingestInFlight = run.catch(() => ({ success: false, count: 0, message: 'Ingestion failed' }));
+  try {
+    return await run;
+  } finally {
+    if (ingestInFlight === run) {
+      ingestInFlight = null;
+    }
+  }
+}
+
+async function runIngestResumePdf(customPath?: string): Promise<{ success: boolean; count: number; message: string }> {
   const hasCliFile = process.argv.includes('--file');
   let targetPath = customPath || parseArgs(process.argv).filePath;
 
@@ -150,8 +219,15 @@ export async function ingestResumePdf(customPath?: string): Promise<{ success: b
     const textChunks = chunkResumeText(rawText);
     console.log(`🧩 Segmented into ${textChunks.length} logical chunk(s).`);
 
-    // Ensure table exists in PostgreSQL
-    await initPgVectorTable();
+    // Ensure table & pgvector extension exist BEFORE spending Gemini embedding API calls
+    const tableReady = await initPgVectorTable();
+    if (!tableReady) {
+      return {
+        success: false,
+        count: 0,
+        message: 'Could not initialize PostgreSQL resume_chunks table (ensure the pgvector extension is installed).',
+      };
+    }
 
     // Generate vector embeddings using gemini-embedding-2
     console.log(`🧠 Generating vector embeddings using gemini-embedding-2...`);
@@ -190,9 +266,13 @@ export async function ingestResumePdf(customPath?: string): Promise<{ success: b
 // Execute script directly if called from CLI
 if (process.argv[1] && process.argv[1].endsWith('ingestResumePdf.ts')) {
   ingestResumePdf()
-    .then(() => closePgPool())
-    .catch((err) => {
+    .then(async (res) => {
+      if (!res.success) process.exitCode = 1;
+      await closePgPool();
+    })
+    .catch(async (err) => {
       console.error(err);
-      closePgPool();
+      process.exitCode = 1;
+      await closePgPool();
     });
 }
