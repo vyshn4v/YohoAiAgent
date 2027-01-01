@@ -9,6 +9,10 @@ dist
 # Change request local tracking (Rule 8)
 CHANGE_REQUEST.md
 
+# Security issues local tracking (Rule 3)
+SECURITY_ISSUES.MD
+SECURITY_ISSUES.md
+
 # Graphify local output & cache
 graphify-out/
 
